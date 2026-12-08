@@ -72,7 +72,7 @@ test('单条消息（隔很久才发一条）→ 也要在窗口后才发车，�
   assert.ok(waited >= 400, `应该等 debounce 窗口（实际只用 ${waited}ms，等于没等）`)
 })
 
-test('群聊仍是各自成轮：两个人叫 → 两轮', async (t) => {
+test('群聊：她忙着的时候，另一个人的呼叫也攒着（读完一起回）', async (t) => {
   const h = await boot(t)
   const groupEvent = (text, id) => ({
     post_type: 'message', message_type: 'group', group_id: 20001, user_id: 30001,
@@ -80,8 +80,10 @@ test('群聊仍是各自成轮：两个人叫 → 两轮', async (t) => {
     message: [{ type: 'at', data: { qq: String(h.kernel.napcat.selfId) } }, { type: 'text', data: { text } }],
   })
   await emitRaw(h.kernel, groupEvent('甲叫', 8201))
-  await sleep(600)
+  // 等第一轮真的开始（她进入"正在回话"状态）
+  await waitFor(() => h.ctx._prompts.length >= 1, { label: '第一轮开始' })
   await emitRaw(h.kernel, groupEvent('乙叫', 8202))
-  await waitFor(() => h.ctx._prompts.length >= 2, { label: '群聊两轮' })
-  assert.equal(h.ctx._prompts.length, 2, '群里两个人叫应该各回各的')
+  await sleep(1200)
+  // 2026-11-21 新契约：她在回话时，别人的消息也不另起一轮，攒到下一轮一起读
+  assert.equal(h.ctx._prompts.length, 1, '她忙的时候不该对第二条另起一轮')
 })

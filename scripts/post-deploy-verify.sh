@@ -36,7 +36,9 @@ active_since=$(systemctl show dsh-web -p ActiveEnterTimestamp --value 2>/dev/nul
 # 时间窗 = 「dsh-web 本次启动时刻」，语义最准（就是"这次启动之后"）。
 # 不能用"脚本启动时刻"（验证可能在就绪后才跑 → 漏掉内核就绪行）；
 # 也不能用固定 "-6min"（手动/延迟跑时会差几十秒就漏 → 假失败）。
-if [ -n "${active_since:-}" ] && since_bound=$(date -d "$active_since" '+%F %T' 2>/dev/null); then
+if [ -n "${active_since:-}" ] && since_bound=$(date -d "$active_since - 5 seconds" '+%F %T' 2>/dev/null); then
+  # ⚠️ 减 5 秒：systemd 的 ActiveEnterTimestamp 会四舍五入，实测"内核就绪"那行可能比它早 1 秒，
+  #    直接拿它当 --since 会把就绪行漏掉 → 每次部署都假失败（2026-11-15 19:21 就是）
   SINCE="$since_bound"
 else
   SINCE="-15min"

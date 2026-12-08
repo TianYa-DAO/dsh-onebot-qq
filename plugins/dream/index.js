@@ -19,6 +19,7 @@ import { collectFragments } from './collect.js'
 import { buildDreamPrompt, parseDreamOutput } from './narrative.js'
 import { appendDream, readDreams, dateOf } from './dreams-file.js'
 import { planEffects, dreamMomentOf } from './consolidate.js'
+import { dreamComplete } from './llm.js'
 
 const STATE_FILE = 'dream.json'
 const TICK_MS = 60 * 1000
@@ -139,38 +140,18 @@ export default {
         const recentDreams = readDreams({ file: dreamsFile(), days: 3 }).map((e) => e.content.slice(0, 120))
 
         const prompt = buildDreamPrompt({ fragments: frag.lines, recentDreams, interests, rhythm })
-        let raw = ''
-        try {
-          const task = await bot.dsh.runIsolatedTask({ name: `做梦(${dayKey})`, prompt, cwd: dataDir(), timeoutMs: 5 * 60 * 1000 })
-          raw = String(task?.text || '')
-        } catch (e) {
-          state.lastError = `写梦失败: ${e.message}`
+        // 直连 provider（不走 DSH 隔离会话：那边会带「必须调工具」的预设，导致空输出）
+        // completeText 只给测试注入用（面板不会暴露它）
+        const complete = typeof cfg().completeText === 'function' ? cfg().completeText : dreamComplete
+        const gen = await complete({ prompt })
+        if (!gen.ok) {
+          state.lastError = `写梦失败: ${gen.error}`
           saveState()
-          log.warn(`[梦] ${state.lastError}`)
-          return { ok: false, reason: 'model-failed', error: e.message }
+          log.warn(`[梦] 写梦失败（${gen.error}），明天再试`)
+          return { ok: false, reason: 'model-failed', error: gen.error }
         }
-
-        let parsed = parseDreamOutput(raw)
-        // 后台会话有时会"只思考不说话"（模型想调工具但没有工具）：重试一次，用最短的强制指令
-        if (!String(raw || '').trim()) {
-          log.warn('[梦] 第一次输出为空，用精简指令重试一次')
-          try {
-            const retry = await bot.dsh.runIsolatedTask({
-              name: `做梦重试(${dayKey})`,
-              prompt: `【后台写作任务·无工具】不要调用任何工具，也不要发消息。直接按下面格式输出中文，不要别的话：\nDREAM: 一段 80~180 字的第一人称梦境散文\nMETA: {"themes":["主题"],"figures":[],"mood":0}\n\n素材：\n${frag.lines.join('\n')}`,
-              cwd: dataDir(),
-              timeoutMs: 5 * 60 * 1000,
-            })
-            raw = String(retry?.text || '')
-            parsed = parseDreamOutput(raw)
-          } catch (e) { log.warn(`[梦] 重试也失败: ${e.message}`) }
-        }
-        if (!String(raw || '').trim()) {
-          // 空输出不写占位（占位会污染日记），只记错误，明天再来
-          state.lastError = '写梦输出为空（模型只思考没输出）'
-          saveState()
-          return { ok: false, reason: 'empty-output' }
-        }
+        const raw = gen.text
+        const parsed = parseDreamOutput(raw)
 
         // 落盘：梦境日记
         const metaLine = parsed.meta?.themes?.length

@@ -315,6 +315,13 @@ export function createDeliver({ napcat, log = console, adminQq = null, longForwa
     const rec = { target: to, text: out.text, ats: out.ats, replyTo: out.replyTo, mode, messageId, hits: safe.hits, wire, turnCtx: out.turnCtx }
     // 每条成功出站都留一行 —— 外部脚本/控制台靠它统计出站量，别改静默
     log.info(`[出站] 发送 ${to} (id=${messageId ?? '?'}, ${out.text.length} 字, ${mode}${safe.hits.length ? ', 脱敏 ' + safe.hits.join('/') : ''})`)
+    // 口吻审计（2026-11-19）：她说了"AI 装深沉"的腔调就记一条，方便看画像里哪条规则没生效
+    try {
+      const AI_TONE = ['这话我记下了', '这事我心里有数', '我守着', '这话说得不轻', '这笔账', '这话我认',
+        '我接下', '这问题我先不接', '我心里有数']
+      const hit = AI_TONE.find((w) => String(out.text || '').includes(w))
+      if (hit) log.warn(`[口吻] 检测到装深沉的腔调「${hit}」→ ${to}：${String(out.text).slice(0, 40)}`)
+    } catch { /* 审计失败不影响发送 */ }
     // 留档 + markSent：留档失败绝不反报"发送失败"（话已经发出去了）
     if (onAfterSend) {
       try { await onAfterSend(rec) } catch (e) { log.warn(`[出站] 留档失败(忽略): ${e.message}`) }

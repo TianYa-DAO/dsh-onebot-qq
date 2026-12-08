@@ -389,6 +389,7 @@ export function createPacing({ log = console, state, clock = null, stateDir = ''
   let onProactiveTurn = null
   // 梦境情绪残留：{ day:'YYYY-MM-DD', penalty:0|1 } —— 只影响"主动找话"的上限，不动人格与回复
   let moodPenalty = { day: '', penalty: 0 }
+  const DECLINED_SETTLE_MS = 8 * 60000   // 起念后多久没动静算空转
   let onRepeat = null
   let isBusy = () => false
 
@@ -937,9 +938,11 @@ export function createPacing({ log = console, state, clock = null, stateDir = ''
     if (!f) return { topics: [], people: [] }
     try {
       const d = JSON.parse(fs.readFileSync(f, 'utf8'))
+      // 保留未知字段（面板/手改可能加过别的东西，别悄悄吃掉）
       return {
-        topics: Array.isArray(d.topics) ? d.topics : [],
-        people: Array.isArray(d.people) ? d.people : [],
+        ...(d && typeof d === 'object' && !Array.isArray(d) ? d : {}),
+        topics: Array.isArray(d?.topics) ? d.topics : [],
+        people: Array.isArray(d?.people) ? d.people : [],
       }
     } catch { return { topics: [], people: [] } }
   }
@@ -984,6 +987,69 @@ export function createPacing({ log = console, state, clock = null, stateDir = ''
     saveInterests(doc)
     return { ok: true, kind: 'topic', name: it.name, score: it.score }
   }
+  /**
+   * 好感度管理（面板「好感」页用，只读写数据，不改任何行为逻辑）
+   *   · 同时给「存的值」和「衰减后」（她读到的是衰减后的）
+   *   · 修改时 at 重置为现在，衰减从此刻重新算
+   */
+  function interestsAdmin() {
+    const doc = loadInterests()
+    const now = nowMs()
+    const decay = (v, at) => clamp100(Number(v) - Math.max(0, (now - (Number(at) || now)) / 86400000) * 2)
+    return {
+      people: doc.people.map((p) => ({
+        qq: p.qq, name: p.name, stored: clamp100(p.affinity), current: decay(p.affinity, p.at), why: p.why || '', at: Number(p.at) || 0,
+      })).sort((a, b) => b.current - a.current),
+      topics: doc.topics.map((t) => ({
+        name: t.name, stored: clamp100(t.score), current: decay(t.score, t.at), why: t.why || '', at: Number(t.at) || 0,
+      })).sort((a, b) => b.current - a.current),
+      decayPerDay: 2,
+    }
+  }
+
+  /** 改/加一条好感（kind: person|topic） */
+  function interestSet({ kind = 'person', key = '', value = null, why = null, name = null } = {}) {
+    const doc = loadInterests()
+    const now = nowMs()
+    const k = String(key || '').trim()
+    if (!k) return { ok: false, error: '缺 key' }
+    if (kind === 'person') {
+      let p = doc.people.find((x) => String(x.qq) === k)
+      if (!p) {
+        p = { qq: /^\d{4,14}$/.test(k) ? k : '', name: String(name || k), affinity: 50, why: '', at: now }
+        doc.people.push(p)
+      }
+      if (name !== null && String(name).trim()) p.name = String(name).trim().slice(0, 24)
+      if (why !== null) p.why = String(why).slice(0, 80)
+      if (value !== null) p.affinity = clamp100(value)
+      p.at = now
+      saveInterests(doc)
+      return { ok: true, kind: 'person', qq: p.qq, stored: p.affinity }
+    }
+    let t = doc.topics.find((x) => x.name === k)
+    if (!t) { t = { name: k.slice(0, 24), score: 50, why: '', at: now }; doc.topics.push(t) }
+    if (name !== null && String(name).trim()) t.name = String(name).trim().slice(0, 24)
+    if (why !== null) t.why = String(why).slice(0, 80)
+    if (value !== null) t.score = clamp100(value)
+    t.at = now
+    saveInterests(doc)
+    return { ok: true, kind: 'topic', name: t.name, stored: t.score }
+  }
+
+  /** 删一条好感 */
+  function interestDel({ kind = 'person', key = '' } = {}) {
+    const doc = loadInterests()
+    const k = String(key || '').trim()
+    if (!k) return { ok: false, error: '缺 key' }
+    const before = kind === 'person' ? doc.people.length : doc.topics.length
+    if (kind === 'person') doc.people = doc.people.filter((x) => String(x.qq) !== k)
+    else doc.topics = doc.topics.filter((x) => x.name !== k)
+    const after = kind === 'person' ? doc.people.length : doc.topics.length
+    if (before === after) return { ok: false, error: '没找到这条' }
+    saveInterests(doc)
+    return { ok: true, removed: before - after }
+  }
+
   /** 给模型/控制台看的兴趣摘要（按时效简单衰减，越久没碰越淡） */
   function interestsView() {
     const doc = loadInterests()
@@ -1350,6 +1416,7 @@ export function createPacing({ log = console, state, clock = null, stateDir = ''
     }
     if (!slot) slot = { evs: [], firstAt: nowMs(), timer: null, run }
     slot.evs.push(ev)
+    slot.lastAt = now
     slot.run = run
     if (slot.timer) clearTimeout(slot.timer)
     const baseWait = isPrivate
@@ -1367,6 +1434,34 @@ export function createPacing({ log = console, state, clock = null, stateDir = ''
   function flush(key) {
     const slot = pending.get(key)
     if (!slot) return
+    // 2026-11-21 主人要求"像真人一样：读完这一堆再回"。
+    // 她一轮要 12~20 秒，期间每 6 秒放一批会堆成好几轮、每轮只看到一小段 → 表现为"一条一条回、顺序错乱"。
+    // 所以：只要这个会话还在回话，就把消息继续攒着（不花模型调用），等她空下来一次性交给她。
+    try {
+      if (isBusy(key)) {
+        if (!slot.heldLogged) {
+          slot.heldLogged = true
+          log.info(`[合批] ${key} 她还在回上一轮 → 先攒着，等她空下来一起看（已攒 ${slot.evs.length} 条）`)
+        }
+        if (slot.timer) clearTimeout(slot.timer)
+        slot.timer = setTimeout(() => flush(key), 800)   // 每 0.8 秒探一次，不花调用
+        slot.timer.unref?.()
+        pending.set(key, slot)
+        return
+      }
+      // 2026-11-22 主人要的：排队也要合并 —— 2 在排队时来 3，3 并进 2，不另起一项。
+      // 做法：她不忙了也不立刻发车，先等「静默确认」这么久；这期间再来消息就续上，最后一次性发。
+      const quiet = Math.max(0, num(c.coalesceQuietMs, 1200))
+      const lastAt = Number(slot.lastAt) || Number(slot.firstAt) || nowMs()
+      const since = nowMs() - lastAt
+      if (quiet > 0 && since < quiet) {
+        if (slot.timer) clearTimeout(slot.timer)
+        slot.timer = setTimeout(() => flush(key), Math.max(120, quiet - since))
+        slot.timer.unref?.()
+        pending.set(key, slot)
+        return
+      }
+    } catch { /* 忙判断失败就按老路径发车 */ }
     pending.delete(key)
     if (slot.timer) clearTimeout(slot.timer)
     const evs = slot.evs
@@ -1406,9 +1501,15 @@ export function createPacing({ log = console, state, clock = null, stateDir = ''
         last.hint = [...(last.hint || []), `[合批图片归属] ${imgOwner.join('；')}（按图片顺序）`]
       }
       const quoted = evs.map((e) => e._scratch?.quoteText).find(Boolean)
-      if (quoted && !last._scratch?.quoteText) last._scratch.quoteText = quoted
+      last._scratch = last._scratch || {}          // 防御：事件没带 _scratch 时也不能炸
+      if (quoted && !last._scratch.quoteText) last._scratch.quoteText = quoted
       last._scratch.mergedCount = evs.length
-      log.info(`[合批] ${key} ${evs.length} 条 → 1 轮（等 ${nowMs() - slot.firstAt}ms）`)
+      const t0 = Number(evs[0]?.time) || 0
+      const t1 = Number(evs[evs.length - 1]?.time) || 0
+      last._scratch.mergedSpanMs = t0 > 0 && t1 >= t0 ? t1 - t0 : 0
+      last._scratch.mergedHeld = Boolean(slot.heldLogged)
+      log.info(`[合批] ${key} ${evs.length} 条合并成 1 轮（${slot.heldLogged ? '她忙时攒的，' : ''}共等 ${nowMs() - slot.firstAt}ms）`
+        + `：${evs.map((e) => String(e.text || '').slice(0, 12)).join(' / ')}`)
     }
     Promise.resolve(slot.run(last)).catch((e) => log.error(`[合批] 执行失败 ${key}: ${e.stack || e.message}`))
   }
@@ -1522,6 +1623,7 @@ export function createPacing({ log = console, state, clock = null, stateDir = ''
     // 兴趣画像（她自己决定喜欢什么 / 想找谁）
     noteInterest,
     interestsView,
+    interestsAdmin, interestSet, interestDel,
     awakeBecauseNightWake,
     submit, flush,
     consider,

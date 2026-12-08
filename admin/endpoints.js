@@ -36,7 +36,7 @@ import {
 import { hasOps } from '../ops/provider.js'
 
 /** 8 个端点名（host 的未知端点报错信息也用它）。 */
-export const ENDPOINTS = ['schema', 'status', 'set', 'module', 'group', 'memory', 'persona', 'action']
+export const ENDPOINTS = ['schema', 'status', 'set', 'module', 'group', 'memory', 'persona', 'action', 'affinity', 'daylog', 'diary']
 
 /** 包版本兜底（优先 kernel.version；内核没给时读自身 package.json）。 */
 const requirePkg = createRequire(import.meta.url)
@@ -1182,6 +1182,73 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
   }
   const REPLY_PRESET_NAMES = { quiet: '安静', semi: '适中', active: '活泼' }
 
+  /** 好感度：读（people/topics，含存的值与衰减后） */
+  async function affinity(payload = {}) {
+    const op = toStr(payload.op) || 'list'
+    if (!kernel?.pacing) return { ok: false, error: 'pacing 未就绪' }
+    if (op === 'list') {
+      const view = kernel.pacing.interestsAdmin()
+      return { ok: true, ...view }
+    }
+    if (op === 'set') {
+      const r = kernel.pacing.interestSet({
+        kind: toStr(payload.kind) || 'person',
+        key: toStr(payload.key),
+        value: payload.value === undefined || payload.value === null || payload.value === '' ? null : Number(payload.value),
+        why: payload.why === undefined ? null : String(payload.why),
+        name: payload.name === undefined ? null : String(payload.name),
+      })
+      return r.ok ? { ok: true, ...r } : { ok: false, error: r.error }
+    }
+    if (op === 'del') {
+      const r = kernel.pacing.interestDel({ kind: toStr(payload.kind) || 'person', key: toStr(payload.key) })
+      return r.ok ? { ok: true, ...r } : { ok: false, error: r.error }
+    }
+    if (op === 'add') {
+      const kind = toStr(payload.kind) || 'person'
+      const key = toStr(payload.key) || toStr(payload.qq) || toStr(payload.name)
+      if (!key) return { ok: false, error: '缺 key/qq/name' }
+      const r = kernel.pacing.interestSet({
+        kind,
+        key,
+        value: payload.value === undefined || payload.value === null || payload.value === '' ? 50 : Number(payload.value),
+        why: toStr(payload.why),
+        name: toStr(payload.name) || key,
+      })
+      return r.ok ? { ok: true, ...r } : { ok: false, error: r.error }
+    }
+    return { ok: false, error: `未知 op：${op}` }
+  }
+
+  /** 每日日志：读最近 N 天（日历页）；op=refresh 手动补写今天 */
+  async function daylog(payload = {}) {
+    const op = toStr(payload.op) || 'list'
+    if (op === 'refresh') {
+      const fn = kernel?.shared?.daylogRefresh
+      if (typeof fn !== 'function') return { ok: false, error: '日志插件未启用' }
+      const r = fn()
+      return { ok: true, today: r }
+    }
+    const fn = kernel?.shared?.daylogRead
+    if (typeof fn !== 'function') return { ok: false, error: '日志插件未启用' }
+    const days = Math.max(1, Math.min(366, Math.round(Number(payload.days) || 30)))
+    return { ok: true, days, entries: fn({ days }) }
+  }
+
+  /** 睡前日记：读最近 N 篇；op=write 立刻写一篇 */
+  async function diary(payload = {}) {
+    const op = toStr(payload.op) || 'list'
+    if (op === 'write') {
+      const fn = kernel?.shared?.diaryWrite
+      if (typeof fn !== 'function') return { ok: false, error: '日志插件未启用' }
+      const r = await fn({ force: Boolean(payload.force) })
+      return r.ok ? { ok: true, ...r } : { ok: false, error: r.reason || 'failed', detail: r }
+    }
+    const fn = kernel?.shared?.diaryRead
+    if (typeof fn !== 'function') return { ok: false, error: '日志插件未启用' }
+    return { ok: true, entries: fn({ days: Math.max(1, Math.min(30, Math.round(Number(payload.days) || 3))) }) }
+  }
+
   async function action(payload = {}) {
     const id = toStr(payload.id)
     if (!id) throw new Error('action 需要 id')
@@ -1469,7 +1536,7 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
   }
 
   // ── 分发 ───────────────────────────────────────────────────
-  const HANDLERS = { schema, status, set, module, group, memory, persona, action }
+  const HANDLERS = { schema, status, set, module, group, memory, persona, action, affinity, daylog, diary }
 
   /**
    * 分发一个端点调用。**永不 throw**：业务失败 = `{ok:false,error}`（host 把它塞进 value 信封）。
@@ -1503,6 +1570,9 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
     memory,
     persona,
     action,
+    affinity,
+    daylog,
+    diary,
     // 给测试/调试用的纯函数
     helpers: { parseGroupMap, parseKeywordMap, listWelcomeImages, SECRET_MASK },
   }

@@ -511,9 +511,11 @@ export default {
       if (!chatKey) return { ok: false, reason: '没有进行中的会话（只能在回话轮里发）' }
       const cap = maxPerTurn()
       if ((turn?.stickersSent || 0) >= cap) return { ok: false, reason: `这轮已经发过 ${turn.stickersSent} 张了（每轮上限 ${cap}）` }
-      // 主动接话一轮最多 2 条（与内核出站钩子同一条规矩；表情包也算一条）
-      if (turn?.wakeKind === 'proactive' && (Number(turn.proactiveMessages) || 0) >= 2) {
-        return { ok: false, reason: '主动接话这轮已经发满 2 条了，别再发' }
+      // 主动接话一轮的条数上限跟着内核配置走（0 = 不限，默认不限）
+      const proCap = Number(bot.shared?.outboundLimits?.().maxProactiveMessagesPerTurn)
+      if (Number.isFinite(proCap) && proCap > 0 && turn?.wakeKind === 'proactive'
+        && (Number(turn.proactiveMessages) || 0) >= proCap) {
+        return { ok: false, reason: `主动接话这轮已经发满 ${proCap} 条了，别再发` }
       }
       const hit = await pick(query, chatKey)
       if (!hit.ok) return hit

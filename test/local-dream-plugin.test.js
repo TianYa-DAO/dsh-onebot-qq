@@ -17,10 +17,15 @@ function makeBot({ dataDir, archiveDir, cfg = {}, modelText, pacing = {} }) {
   const moods = []
   const bot = {
     id: 'dream',
-    cfg: { enabled: true, affectInterests: true, affectMood: true, keepDays: 60, minFragments: 3, ...cfg },
+    cfg: {
+      enabled: true, affectInterests: true, affectMood: true, keepDays: 60, minFragments: 3,
+      memgraphEndpoint: 'http://127.0.0.1:1',   // 测试绝不往真实记忆库写东西（19:19 那次就污染了 99 条）
+      // 测试注入：不真的打网络
+      completeText: async () => ({ ok: true, text: modelText ?? 'DREAM: 一片很亮的水。\nMETA: {"themes":["水"],"figures":[],"mood":0}' }),
+      ...cfg,
+    },
     log: { info() {}, warn() {}, debug() {}, error() {} },
     core: { dataDir, archive: { dir: archiveDir } },
-    dsh: { runIsolatedTask: async () => ({ ok: true, text: modelText ?? 'DREAM: 一片很亮的水。\nMETA: {"themes":["水"],"figures":[],"mood":0}' }) },
     pacing: {
       interestsView: () => ({ topics: [{ name: '瓦夜', score: 70 }], people: [{ name: '主人', qq: '10002' }] }),
       quietWindowFor: () => ({ startMin: 150, sleepMin: 480, endMin: 630, allNighter: false, enabled: true }),
@@ -112,7 +117,7 @@ test('素材不足 → 不做梦（不调模型、不写文件）', async (t) =>
   plugin.setup(h.bot)
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
   let called = false
-  h.bot.dsh.runIsolatedTask = async () => { called = true; return { ok: true, text: '' } }
+  h.bot.cfg.completeText = async () => { called = true; return { ok: true, text: '' } }
   const r = await h.shared.dreamRun()
   assert.equal(r.ok, false)
   assert.equal(r.reason, 'too-few-fragments')
@@ -124,7 +129,7 @@ test('同一天第二次 → already（幂等，不重复调模型）', async (t
   const h = boot(t)
   await h.shared.dreamRun({ force: true })
   let called = 0
-  h.bot.dsh.runIsolatedTask = async () => { called += 1; return { ok: true, text: 'DREAM: x\nMETA: {"themes":[],"figures":[],"mood":0}' } }
+  h.bot.cfg.completeText = async () => { called += 1; return { ok: true, text: 'DREAM: x\nMETA: {"themes":[],"figures":[],"mood":0}' } }
   const r = await h.shared.dreamRun()
   assert.equal(r.ok, false)
   assert.equal(r.reason, 'already')
@@ -160,7 +165,7 @@ test('read_dreams 工具：能读到刚写的梦；days 越界夹紧；没文件
 
 test('模型失败 → 不写文件、记 lastError、不抛', async (t) => {
   const h = boot(t)
-  h.bot.dsh.runIsolatedTask = async () => { throw new Error('provider down') }
+  h.bot.cfg.completeText = async () => ({ ok: false, text: '', error: 'provider down' })
   const r = await h.shared.dreamRun({ force: true })
   assert.equal(r.ok, false)
   assert.equal(r.reason, 'model-failed')

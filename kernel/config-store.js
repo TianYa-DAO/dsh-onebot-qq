@@ -67,6 +67,9 @@ export function defaultConfig() {
     },
     archive: { enabled: true, dir: 'logs/qq_chat' },
     toolPrefix: 'mcp__qq__',
+    // 模型失败熔断器（按会话计：连续失败到阈值就停止调用模型，冷却后只放一次探测）。
+    // 防的是「模型持续报错 → 每条消息都再试 → 烧光额度」；阈值/冷却运行期现读，控制台可热改。
+    circuitBreaker: { enabled: true, threshold: 4, cooldownMin: 30, notify: true },
     plugins: {},
     pluginConfig: {},
     pacing: {

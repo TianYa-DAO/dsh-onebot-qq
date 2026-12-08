@@ -27,13 +27,14 @@ import { createRequire } from 'node:module'
 
 import { CONTRACT_VERSION, STAGES, withDefaults, createEvent, createTurnContext } from './contracts.js'
 import {
-  normalizeEvent, buildPromptText, extractText, renderForward, senderNameOf, detectImageMediaType, parseKeywordLines,
+  normalizeEvent, buildPromptText, extractText, renderForward, forwardNodes, senderNameOf, detectImageMediaType, parseKeywordLines,
 } from './kernel/format.js'
 
 import { NapCatAdapter } from './kernel/napcat-adapter.js'
 import { ChatState, Pipeline, createDeliver, turnStore } from './kernel/state-pipeline.js'
 import { createPacing } from './kernel/pacing.js'
 import { createDshDriver } from './kernel/dsh-driver.js'
+import { createCircuitBreaker } from './kernel/circuit-breaker.js'
 import { startCompatServer } from './kernel/compat-server.js'
 import { loadConfig, validateConfig, resolveRuntimePaths, saveConfig } from './kernel/config-store.js'
 import { ensureDir, resolveTmpDir, normForCompare } from './platform/paths.js'
@@ -524,6 +525,10 @@ export async function apply(ctx, bundleConfig = {}) {
   kernel.deliver = deliver
   // 媒体发送同样走 deliver.media（强制 caption 脱敏 + toWellFormedText + 留档）
   kernel.sendMedia = (target, cqBody, caption = '') => deliver.media(target, cqBody, caption)
+  // 插件读 outbound 上限用（表情包插件要跟内核同一条规矩；0 = 不限）
+  kernel.shared.outboundLimits = () => ({
+    maxProactiveMessagesPerTurn: Number(runtime.outbound?.maxProactiveMessagesPerTurn) || 0,
+  })
 
   // ── 内置出站钩子①：主动接话轮的硬约束（代码强制，不靠提示词）──
   //   · 不 @、不引用：主动接话不指人、不挂"我在回你"的语义
@@ -543,9 +548,13 @@ export async function apply(ctx, bundleConfig = {}) {
     if (Number(out.replyTo) !== forceQuote) out.replyTo = forceQuote
     out.noForward = true
     turnCtx.proactiveMessages = (Number(turnCtx.proactiveMessages) || 0) + 1
-    if (turnCtx.proactiveMessages > 2) {
+    // 2026-11-15 主人要求：主动接话一轮的条数不再写死 2 条。
+    // 用 outbound.maxProactiveMessagesPerTurn 控制，**0 = 不限**（默认 0）；
+    // 想重新收紧就填个正数（例如 2）。@/引用/noForward 这些语义约束照旧。
+    const proCap = Number(runtime.outbound?.maxProactiveMessagesPerTurn)
+    if (Number.isFinite(proCap) && proCap > 0 && turnCtx.proactiveMessages > proCap) {
       out.blocked = true
-      out.blockReason = '主动接话一轮最多 2 条（本轮已经发过 2 条），这条不发，也别再调任何发送工具'
+      out.blockReason = `主动接话一轮最多 ${proCap} 条（本轮已经发过 ${proCap} 条），这条不发，也别再调任何发送工具`
       return
     }
     const maxChars = Number(pacing.config?.reply?.maxChars) || 120
@@ -617,6 +626,31 @@ export async function apply(ctx, bundleConfig = {}) {
     maintSessionIds: kernel.maintSessionIds,
   })
   kernel.dsh = dsh
+
+  // ── 模型失败熔断器：连续失败到阈值 → 停止调用模型，冷却后只放一次探测 ──
+  //   病根：模型持续报错时机器人每条消息都再调一次（每轮 1~6 次），没有任何"停手"机制 → 烧额度。
+  //   计数按 chatKey（不按 sessionId：会话被重建后仍是同一条线），状态全在内存。
+  //   阈值/冷却每次现读 `runtime.circuitBreaker`（控制台热改立即生效）。
+  const circuitClock = { now: () => Date.now() }
+  const circuit = createCircuitBreaker({
+    log: logFor('circuit'),
+    clock: circuitClock,
+    getConfig: () => runtime.circuitBreaker || {},
+    // 熔断时私聊主人告警（一次性）：走唯一出站口 deliver（主人私聊豁免脱敏）
+    notifyAdmin: async ({ chatKey, fails, cooldownMin, error }) => {
+      const admin = Number(runtime.adminQq) || 0
+      if (!admin) {
+        log.warn(`[熔断] 没有配置主人 QQ，跳过告警私聊 (${chatKey})`)
+        return
+      }
+      await deliver(`private:${admin}`, `⚠️ 熔断了：${chatKey} 连续 ${fails} 轮模型失败，已停 ${cooldownMin} 分钟。最近错误：${error || '（无错误信息）'}`, { turnCtx: null })
+    },
+  })
+  kernel.circuit = circuit
+  kernel.circuitClock = circuitClock // 测试/自检可注入时钟（线上默认 Date.now）
+  kernel.circuitStatus = () => circuit.status()
+  // 插件/控制台可读：`bot.shared.circuitStatus()`
+  kernel.shared.circuitStatus = () => circuit.status()
 
   // ── 历史会话归位：升级 / 换数据目录后，旧 session 的 header cwd 可能是旧路径 ──
   // 旧数据目录名（dsh-qq-bot）现在是指向新目录的兼容软链时，attachSession 会按 header cwd 的
@@ -972,14 +1006,17 @@ export async function apply(ctx, bundleConfig = {}) {
     }
     if (ev.wake && fwdItems.length) {
       const parts = []
+      let nodeCount = 0   // 真实条数：头部要报这个，不能报"渲染出了几行"
       for (const item of fwdItems.slice(0, 2)) {   // 一条消息最多两条转发
         // ① 先用已经内联好的正文（主路径，省一次接口且更可靠）
-        let rendered = renderForward(Array.isArray(item?.content) ? { content: item.content } : null)
+        const inline = Array.isArray(item?.content) ? { content: item.content } : null
+        let rendered = inline ? renderForward(inline) : ''
+        if (inline) nodeCount += forwardNodes(inline).length
         // ② 内联没有才回退请求（有些来源确实只给 id）
         if (!rendered && item?.id) {
           try {
             const fwd = await napcat.getForwardMsg(item.id)
-            rendered = fwd ? renderForward(fwd) : ''
+            if (fwd) { rendered = renderForward(fwd); nodeCount += forwardNodes(fwd).length }
           } catch (e) {
             log.warn(`取合并转发失败（id=${item.id}）: ${e.message}`)
           }
@@ -989,8 +1026,11 @@ export async function apply(ctx, bundleConfig = {}) {
       // ⚠️ 不能塞进 hint 末尾：那里混着"只写正文收不到"等系统提示，模型容易当成元数据忽略，
       //    然后在回话里说"我没收到/看不到"。改为独立的正文块，紧跟消息正文之后（见 buildPromptText）。
       if (parts.length) {
-        const lines = parts.join('\n---\n').split('\n').filter((x) => x.trim())
-        ev._scratch.forwardBlock = `[他用「合并转发」发来的聊天记录 · ${lines.length} 条（原文见下，你能看到内容）]\n${parts.join('\n---\n')}`
+        const body = parts.join('\n---\n')
+        const total = nodeCount || body.split('\n').filter((x) => x.trim()).length
+        ev._scratch.forwardBlock = `[他用「合并转发」发来的聊天记录 · ${total} 条（原文见下，你能看到内容）]\n${body}`
+        // 真超长才记一条 WARN（下次线上再报"看不全"时，日志里能直接看到是条数超了还是取不到）
+        if (/还有 \d+ 条未列出/.test(body)) log.warn(`[合并转发] ${ev.chatKey} 共 ${total} 条，超出预算未全放（已标注剩余条数）`)
       }
     }
 
@@ -1162,7 +1202,7 @@ export async function apply(ctx, bundleConfig = {}) {
     if (!key || boundTurnHooks.has(key)) return
     boundTurnHooks.add(key)
     dsh.onTurnStart(key, () => startPendingTurn(key))
-    dsh.onTurnEnd(key, () => finishRunningTurn(key))
+    dsh.onTurnEnd(key, (event) => finishRunningTurn(key, event))
   }
   function startPendingTurn(sessionId) {
     const key = String(sessionId || '')
@@ -1178,7 +1218,7 @@ export async function apply(ctx, bundleConfig = {}) {
     holdActiveTurn(turnCtx.chatKey, turnCtx)
     log.debug(`turn/start 绑定 ${key} → ${turnCtx.chatKey}#${turnCtx.triggerMsgId ?? '-'}`)
   }
-  function finishRunningTurn(sessionId) {
+  function finishRunningTurn(sessionId, event) {
     const key = String(sessionId || '')
     const turnCtx = kernel.turnBySession.get(key) || null
     if (turnCtx) {
@@ -1194,6 +1234,15 @@ export async function apply(ctx, bundleConfig = {}) {
       const at = activeTurnTimers.get(turnCtx.chatKey)
       if (at) { clearTimeout(at); activeTurnTimers.delete(turnCtx.chatKey) }
     }
+    // 熔断记账：只按 chatKey 计（同一会话重建 session 后仍算同一条线）；
+    // 认不出 chatKey（不是 QQ 回合 / 已清理）就不计，免得把别的线搅进来。
+    if (turnCtx?.chatKey) {
+      try {
+        circuit.recordTurnEnd(String(turnCtx.chatKey), event, { probe: turnCtx._circuitProbe === true })
+      } catch (e) {
+        log.warn(`[熔断] 记账异常（忽略，不影响本轮清理）: ${e.message}`)
+      }
+    }
   }
 
   // ── 入站：一条消息走完全部阶段，末端交给 agent ───────────────
@@ -1202,6 +1251,26 @@ export async function apply(ctx, bundleConfig = {}) {
     // 用它把 排队等待 和 模型耗时 分开，否则慢在哪儿只能猜。
     if (ev?.turnCtx) ev.turnCtx._runAt = Date.now()
     if (!ev.wake) return
+    // ── 熔断闸门（必须在 ensureSession 之前：熔断期间一次模型调用都不产生）──
+    //    普通用户消息：每个冷却期只回一句固定话术（不走模型）；其余消息静默但留日志；
+    //    主动接话/续聊：没人在等，直接静默跳过，不发话术。
+    const selfInitiated = ev.wake.kind === 'proactive' || ev.wake.kind === 'continuation'
+    const gate = circuit.guard(ev.chatKey, { selfInitiated })
+    if (!gate.allow) {
+      const mins = gate.remainingMs > 0 ? Math.ceil(gate.remainingMs / 60000) : 0
+      if (gate.replyText) {
+        await deliver(ev.chatKey, gate.replyText, { turnCtx: null })
+          .catch((e) => log.warn(`[熔断] 固定话术发送失败 (${ev.chatKey}): ${e.message}`))
+      }
+      log.warn(`[熔断] ${ev.chatKey} 熔断中（${gate.action}，剩 ${mins} 分钟）→ 本轮不调用模型`
+        + (gate.replyText ? '，已回固定话术'
+          : selfInitiated ? '，主动轮静默' : '，本冷却期话术已回过，静默'))
+      return
+    }
+    if (gate.probe && ev.turnCtx) {
+      ev.turnCtx._circuitProbe = true
+      log.info(`[熔断] ${ev.chatKey} 冷却结束 → 本轮作为探测（成功解除熔断，失败冷却翻倍）`)
+    }
     // Pipeline.run 已经创建了 ev.turnCtx 并放入 turnStore
     const turnCtx = ev.turnCtx
     // 连续对话的起点：只有"真人唤醒"才会登记链（pacing 内部还会再按 wake.kind 过滤一次）
@@ -1253,6 +1322,8 @@ export async function apply(ctx, bundleConfig = {}) {
         if (turnCtx._hasAnchor) state.consumeTurnAnchor(ev.chatKey, ev.messageId)
       }
       log.error(`提交 agent 失败 (${ev.chatKey}): ${e.message}`)
+      // 熔断探测轮没跑起来：按"探测失败"收尾（普通轮不计数 —— 没调模型，不烧额度）
+      try { circuit.recordTurnNotStarted(ev.chatKey, { probe: turnCtx._circuitProbe === true, error: e.message }) } catch { /* 记账失败不影响兜底出站 */ }
       // 兜底也必须走 deliver（强制脱敏 + 留档）—— 根治旧实现错误裸发漏脱敏的 bug！
       // 主动接话轮是"自己找话"，出错时**静默**（群里没人在等它，别突然冒一句「出错了」）。
       if (ev._scratch?.silentFailure) log.warn(`[主动接话] 本轮失败（已静默）: ${e.message}`)
@@ -1303,8 +1374,12 @@ export async function apply(ctx, bundleConfig = {}) {
         : '[主动接话:没人叫你,群里正聊着;想接就自然接一句,不想说这轮就别调发送工具]')
     if (isPrivateChat) {
       // 私聊：没有"群上文"，直接把最近几条私聊从归档里拼成一段（她自己能看懂时间感）
-      ev.hint[ev.hint.length - 1] = '[主动找话:你和这个人有一阵没说话了。想发条消息就发(可以问问他近况、'
-        + '接上次的话题、或者分享点你自己的事);不想发这轮就别调发送工具,别硬找话说]'
+      // ⚠️ 整组重建而不是覆盖最后一条：上面起的念头(hint)里可能带"群里"字样，私聊里一个字都不能留
+      const keepDesire = ev.hint.find((h) => h.includes('[你自己想说话]') || h.includes('[夜醒]'))
+      ev.hint.length = 0
+      if (keepDesire) ev.hint.push(keepDesire.replace(/群里|这个群|群里正聊着/g, '对话框'))
+      ev.hint.push('[主动找话:你和这个人有一阵没说话了。想发条消息就发(可以问问他近况、'
+        + '接上次的话题、或者分享点你自己的事);不想发这轮就别调发送工具,别硬找话说]')
       try {
         const qq = privM[1]
         const file = path.join(archiveCfg.dir || path.join(dataDir, 'logs', 'qq_chat'), `private_${qq}.jsonl`)
@@ -1473,6 +1548,8 @@ export async function apply(ctx, bundleConfig = {}) {
     tools: [...kernel.toolDefs.keys()].map((k) => `${prefix}${k}`),
     commands: [...kernel.commands.keys()],
     proactive: pacing.stats(),
+    // 熔断器内存状态（哪个会话连续失败、是否熔断、还剩多久）—— 面板/自检直接读
+    circuit: circuit.status(),
     config: { dataDir, configPath, toolPrefix: prefix, adminQq: kernel.adminQq, configReady, version: PACKAGE_VERSION },
   })
 

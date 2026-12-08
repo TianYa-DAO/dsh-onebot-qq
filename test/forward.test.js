@@ -68,11 +68,16 @@ test('renderForward：单条正文按 perItemChars 截断', () => {
   assert.ok(out.length < 80, '单条要被截断，实际长度 ' + out.length)
 })
 
-test('renderForward：总字数超 totalChars 时整体截断并加省略号', () => {
+test('renderForward：总字数超 totalChars 时截断，并明确标注还剩多少条（不切半行）', () => {
   const messages = Array.from({ length: 30 }, (_, i) => msg(1000 + i, 'u' + i, t('内容'.repeat(20))))
   const out = renderForward({ messages }, { totalChars: 200 })
-  assert.ok(out.length <= 210, '总长要受控，实际 ' + out.length)
-  assert.match(out, /…$/)
+  // 2026-11-19：以前是按字符硬切（末行被砍成半句、剩余条数也算错）。现在预算只落在两条之间，
+  // 并写明「还有 N 条未列出，共 M 条」—— 断言跟着这个更强的契约走。
+  assert.ok(out.length <= 260, '总长要受控（含截断提示），实际 ' + out.length)
+  assert.match(out, /…（还有 \d+ 条未列出，共 30 条）$/, '截断必须明确标注剩余条数')
+  for (const line of out.split('\n').slice(0, -1)) {
+    assert.match(line, /^\[u\d+\(QQ:\d+\)\]: 内容(内容)+$/, '不能出现被拦腰截断的行：' + line)
+  }
 })
 
 test('renderForward：空/异常输入返回空串（调用方据此降级）', () => {

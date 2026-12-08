@@ -356,55 +356,84 @@ function extractCardUrl(seg) {
  *  · 卡片链接抽出来单独放 cards，**不塞进 text**：保持"卡片不算文字"的旧行为，只有链接解析用它。
  */
 /**
+ * 把各种来源的转发结构归一成「节点数组」。
+ *
+ * 吃四种外壳（真机/各版本都遇到过）：
+ *   · get_forward_msg 的返回        → { messages: [...] }
+ *   · get_msg 内联的 forward 段     → { content: [...] }（本机真机走这条）
+ *   · OneBot 某些实现的 node 数组   → { message: [...] }
+ *   · 直接给数组
+ * 每条若是 `{ type:'node', data:{...} }` 包裹的，就地展开成 data（正文/昵称都在里面）。
+ *
+ * @param {any} forward
+ * @returns {Array} 节点数组（永远是数组，空输入返回 []）
+ */
+export function forwardNodes(forward) {
+  const list = Array.isArray(forward) ? forward
+    : Array.isArray(forward?.messages) ? forward.messages
+      : Array.isArray(forward?.content) ? forward.content
+        : Array.isArray(forward?.message) ? forward.message
+          : []
+  return list.map((it) => (it && it.type === 'node' && it.data && typeof it.data === 'object' ? it.data : it))
+}
+
+/** 渲染一条转发节点：`[昵称(QQ:号)]: 正文`（正文超长时截断并留 `…`） */
+function renderForwardLine(it, perItem) {
+  const uid = it?.sender?.user_id ?? it?.user_id ?? it?.uin ?? ''
+  // node 包裹（{type:'node',data:{...}}）没有 sender 子对象，昵称/名片直接在 data 上
+  const name = String(it?.sender?.card || it?.sender?.nickname || it?.card || it?.nickname || uid || '?')
+  // 每条内容按段解析（不递归 parse 转发 —— 嵌套转发极罕见，且会被 QQ 折叠）
+  // ⚠️ 真机：内层条目的 message 有时是空字符串/空数组，正文只在 raw_message 里
+  const flat = String(extractText(it?.message ?? it?.content ?? '', null).text
+    || String(it?.raw_message ?? '').trim()
+    || '[非文字]').replace(/\s+/g, ' ').trim()
+  const clipped = [...flat].length > perItem
+  const body = clipChars(flat, perItem) + (clipped ? '…' : '')
+  return `[${name}${uid ? `(QQ:${uid})` : ''}]: ${body}`
+}
+
+/**
  * 把一条合并转发（get_forward_msg 的返回）渲染成可读文本。
  *
  * 为什么单独一个函数：转发是**嵌套结构**（一条转发里还有发送者、时间、以及任意段），
  * 内联在 extractText 里会和主流程互相纠缠；而且它是**纯函数**，测试不用起 NapCat。
  *
- * 取舍：
- *   · 每条前缀 `[昵称(QQ:号)]: `（跟群上文格式一致，模型认这个形状）
- *   · 单条正文 clip 到 `perItemChars`，整体 clip 到 `totalChars` —— 一条 200 条的转发
- *     全塞进去会把上下文撑爆，而模型只需要"大概聊了啥"
- *   · 超量时明确告诉模型"后面还有 N 条省略"，别让它以为就这些
+ * 取舍（2026-11-19 修）：默认上限必须**装得下一次正常转发**。原来是 30 条 / 每条 80 字 /
+ * 总共 2000 字，而主路径调用时不传 opts —— 实测一条 34 条的转发会静默丢掉最后 4 条，
+ * 长消息被砍到 80 字。现在放宽到 200 条 / 每条 500 字 / 总共 8000 字；
+ * 真超了也**不再静默**：尾部明确写「还有 N 条未列出，共 M 条」，N 含被字数预算挡掉的那些。
+ * 预算只落在两条之间（行内不会拦腰截断，单条超长才用 `…` 标）。
  *
- * @param {{messages:Array}|null} forward  get_forward_msg 的返回
+ * @param {{messages?:Array, content?:Array, message?:Array}|Array|null} forward
  * @param {object} [opts]
- * @param {number} [opts.maxItems]      最多渲染几条（默认 30）
- * @param {number} [opts.perItemChars]  单条最多多少字（默认 80）
- * @param {number} [opts.totalChars]    总字数上限（默认 2000）
+ * @param {number} [opts.maxItems]      最多渲染几条（默认 200）
+ * @param {number} [opts.perItemChars]  单条最多多少字（默认 500）
+ * @param {number} [opts.totalChars]    总字数上限（默认 8000）
  * @returns {string} 渲染结果；forward 为空时返回 ''（调用方据此降级）
  */
 export function renderForward(forward, opts = {}) {
-  // 两种来源都吃：
-  //   · get_forward_msg 的返回 → { messages: [...] }
-  //   · get_msg 内联的 forward 段 → { content: [...] }（真机走这条，别漏）
-  const list = Array.isArray(forward?.messages) ? forward.messages
-    : Array.isArray(forward?.content) ? forward.content
-      : Array.isArray(forward) ? forward
-        : []
+  const list = forwardNodes(forward)
   if (!list.length) return ''
-  const maxItems = Number(opts.maxItems) > 0 ? Number(opts.maxItems) : 30
-  const perItem = Number(opts.perItemChars) > 0 ? Number(opts.perItemChars) : 80
-  const total = Number(opts.totalChars) > 0 ? Number(opts.totalChars) : 2000
+  const maxItems = Number(opts.maxItems) > 0 ? Number(opts.maxItems) : 200
+  const perItem = Number(opts.perItemChars) > 0 ? Number(opts.perItemChars) : 500
+  const total = Number(opts.totalChars) > 0 ? Number(opts.totalChars) : 8000
 
-  const shown = list.slice(0, maxItems)
   const lines = []
-  for (const it of shown) {
-    const uid = it?.sender?.user_id ?? it?.user_id ?? ''
-    const name = String(it?.sender?.card || it?.sender?.nickname || uid || '?')
-    // 每条内容按段解析（不递归 parse 转发 —— 嵌套转发极罕见，且会被 QQ 折叠）
-    // ⚠️ 真机：内层条目的 message 有时是空字符串/空数组，正文只在 raw_message 里
-    const body = clipChars(extractText(it?.message ?? it?.content ?? '', null).text
-      || String(it?.raw_message ?? '').trim()
-      || '[非文字]', perItem)
-      .replace(/\s+/g, ' ')
-      .trim()
-    lines.push(`[${name}${uid ? `(QQ:${uid})` : ''}]: ${body}`)
+  let used = 0
+  for (const it of list.slice(0, maxItems)) {
+    const line = renderForwardLine(it, perItem)
+    const cost = (lines.length ? 1 : 0) + line.length
+    if (used + cost > total) break
+    lines.push(line)
+    used += cost
   }
+  // 一条都放不进去（totalChars 给得比首行还小）：至少给首行开头，别返回纯提示
+  if (!lines.length && list.length) lines.push(`${clipChars(renderForwardLine(list[0], perItem), Math.max(20, total - 1))}…`)
   let text = lines.join('\n')
-  if (text.length > total) text = `${clipChars(text, total)}…`
-  const rest = list.length - shown.length
-  if (rest > 0) text += `\n…（还有 ${rest} 条未列出）`
+  // rest 必须包含「被 maxItems 挡掉的」+「被 totalChars 挡掉的」，
+  // 否则模型会被告知"还有 4 条"，实际少了 8 条（旧实现的 bug）。
+  const rest = list.length - lines.length
+  if (rest > 0) text += `${text ? '\n' : ''}…（还有 ${rest} 条未列出，共 ${list.length} 条）`
   return text
 }
 
@@ -554,7 +583,14 @@ export function buildPromptText(ev, opts = {}) {
   // 唤醒标记：关键词/接续/主动接话各自一句短标记（完整口吻规则在 QQ 线的 CLAUDE.local.md，别在这儿堆）
   const wakeMark = ev.wake?.kind === 'keyword' ? `[关键词:${ev.wake.keyword}] `
     : ev.wake?.kind === 'followup' ? '[接上条] '
-      : ev.wake?.kind === 'proactive' ? '[主动接话候选:没人叫你,群里正聊着;想接就自然接一句,不想接这轮就别调发送工具] '
+      : ev.wake?.kind === 'proactive'
+        // ⚠️ 私聊不能出现"群"字（2026-11-15 她用"今天群里挺静的"回私聊就是这个 bug）
+        ? (ev.isGroup
+          ? '[主动接话候选:没人叫你,群里正聊着;想接就自然接一句,不想接这轮就别调发送工具] '
+          : '[主动接话候选:你和这个人有一阵没说话了;想发就发一条,不想发这轮就别调发送工具] ')
+        : ev.wake?.kind === 'continuation' && !ev.isGroup
+          ? '[续聊检查:你刚回过这个人话,之后又来消息(见上文);想补一句就正常发,不想补就什么都别做] '
+          : ev.wake?.kind === 'continuation' ? '[接上条] '
         : ev.wake?.kind === 'welcome' ? '[入群欢迎轮:这是系统的入群通知,不是群友发言;按下面提示发欢迎语] ' : ''
   // 群里必须带说话人+QQ：同名/近名的人靠号码才能分开（否则会把 A 说的话安到 B 头上）
   // 主动接话轮/入群欢迎轮的"触发"不是某个人发的消息 → 不挂说话人前缀，避免凭空出现一个空名字
@@ -571,6 +607,16 @@ export function buildPromptText(ev, opts = {}) {
   const imgHint = ev.imagePaths?.length ? `\n[图: ${ev.imagePaths.join(', ')}]` : ''
   const ctx = ev.historyBlock ? `\n${ev.historyBlock}` : ''
   const hints = ev.hint?.length ? `\n${ev.hint.join(' ')}` : ''
+  // 这一轮是不是"攒了一批才给她"的：像真人刚看完手机那样读，然后自己决定回哪些
+  const batchHint = (() => {
+    const n = Number(ev._scratch?.mergedCount) || 0
+    const spanMs = Number(ev._scratch?.mergedSpanMs) || 0
+    if (n < 3 && spanMs < 60000) return ''
+    const span = spanMs >= 60000 ? `${Math.round(spanMs / 60000)} 分钟` : `${Math.round(spanMs / 1000)} 秒`
+    return `\n[这段时间陆续来了 ${n || '几'} 条，跨了 ${span}（都在上面）。像刚看完手机那样：
+先读完整段，再自己决定接哪几条 —— 可以只回最后那句、也可以回中间最要紧的；
+**不要逐条复读**，也别把已经过去的话题再捡起来。想跳过就跳过，这轮不发也算正常。]`
+  })()
   // 双保险：拼好的 prompt 再兜一道合法化 —— 历史里只要带一个孤立代理，上游就整轮 400
-  return toWellFormedText(head + wakeMark + speaker + (ev.text || '') + forward + fileHint + quote + cardHint + imgHint + ctx + hints + '\n[提醒:只写正文收不到]')
+  return toWellFormedText(head + wakeMark + speaker + (ev.text || '') + forward + fileHint + quote + cardHint + imgHint + ctx + hints + batchHint + '\n[提醒:只写正文收不到]')
 }

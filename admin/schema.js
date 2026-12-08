@@ -213,6 +213,28 @@ export const CORE_CONTROLS = [
     hint: '距上一条群消息超过这个间隔 = 不是连发，直接回答、不进合批。',
   },
 
+  // ── 模型失败熔断器：连续失败就停手，防「持续报错 → 不停重试 → 烧额度」──
+  {
+    key: 'circuitBreaker.enabled', group: '熔断', type: 'bool', label: '启用模型失败熔断器', default: true,
+    hint: '开：某个会话连续 N 轮模型失败后，暂停调用模型一段时间（冷却结束只放 1 次探测），'
+      + '防止"模型持续报错 → 每条消息都再试一次 → 烧光额度"。关：恢复原来的"每轮都试一次"。',
+  },
+  {
+    key: 'circuitBreaker.threshold', group: '熔断', type: 'int', label: '连续失败几轮触发熔断', unit: '轮',
+    min: 1, max: 20, step: 1, default: 4,
+    hint: '同一个会话连续这么多轮模型失败（turn/end 的 reason=error）就熔断。被取消/中断的轮次（aborted）不计入。',
+  },
+  {
+    key: 'circuitBreaker.cooldownMin', group: '熔断', type: 'int', label: '熔断后停多久', unit: '分钟',
+    min: 1, max: 720, step: 1, default: 30,
+    hint: '第一次熔断停这么久（期间一次模型都不调）。冷却结束只放行 1 次探测：成功就完全恢复，'
+      + '失败则冷却翻倍（30 → 60 → 120 → 240 分钟封顶）。',
+  },
+  {
+    key: 'circuitBreaker.notify', group: '熔断', type: 'bool', label: '熔断时私聊告警主人', default: true,
+    hint: '开：每次熔断私聊主人一条「⚠️ 熔断了：<会话> 连续 N 轮模型失败，已停 M 分钟。最近错误：…」。同一次熔断只发一条。',
+  },
+
   // ── 主动接话：没人叫也偶尔接一句（高级项默认折叠）─────────────
   // 频率口径只有一种：实际间隔 = max(最小间隔, 60 分钟 ÷ 每小时次数)。
   {

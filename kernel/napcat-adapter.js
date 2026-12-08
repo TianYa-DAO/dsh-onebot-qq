@@ -419,9 +419,11 @@ export class NapCatAdapter {
       const { data } = await this._post('get_forward_msg', { id: String(forwardId) }, 15000)
       if (data?.status !== 'ok' || !data?.data) return null
       const d = data.data
-      // NapCat 有的版本把 messages 直接放 data，有的放 data.data
+      // NapCat 有的版本把 messages 直接放 data，有的放 data.data，
+      // 还有的按 OneBot 的 node 规范给 { message: [ {type:'node',data:{...}} ] }（renderForward 会展开）
       const messages = Array.isArray(d.messages) ? d.messages
-        : (Array.isArray(d.data?.messages) ? d.data.messages : null)
+        : (Array.isArray(d.data?.messages) ? d.data.messages
+          : (Array.isArray(d.message) ? d.message : null))
       return messages ? { messages } : null
     } catch (e) {
       this.log.debug(`get_forward_msg 失败 (${forwardId}): ${e.message}`)

@@ -424,6 +424,8 @@ async function tryRecall(bot, ev) {
   return true
 }
 
+import { reconcileQuarantine } from './quarantine.js'
+
 export default {
   id: 'gate-wake',
   title: '门禁与唤醒',
@@ -454,6 +456,38 @@ export default {
     }
 
     // ── pre-gate：硬门禁（fail-closed 阶段；异常会被内核当"拦住"，所以只做纯判断） ──
+    // ── 屏蔽群的语料隔离：让磁盘跟上 ignoreGroups（勾选后自动搬走旧归档/群记忆）──
+    let quarantineTimer = null
+    let lastQuarantineKey = ''
+    function reconcileQuarantineNow() {
+      try {
+        if (effective(bot, 'autoQuarantine') === false) return
+        const dir = String(bot.core?.dataDir || '').trim()
+        if (!dir) return
+        const list = toNumList(effective(bot, 'ignoreGroups'))
+        const key = list.join(',')
+        const r = reconcileQuarantine({ dataDir: dir, ignoredGroups: list })
+        if (r.quarantined.length) log.info(`[隔离] 已搬出语料目录：群 ${r.quarantined.join('、')}（数据保留，解除屏蔽会自动搬回）`)
+        if (r.restored.length) log.info(`[隔离] 已恢复回语料目录：群 ${r.restored.join('、')}`)
+        for (const e of r.errors || []) log.warn(`[隔离] 对账问题：${e}`)
+        lastQuarantineKey = key
+      } catch (e) {
+        try { log.debug(`[隔离] 对账失败（不影响聊天）：${e.message}`) } catch { /* 忽略 */ }
+      }
+    }
+    quarantineTimer = setInterval(() => {
+      // 只在名单变化时真干活，省得每分钟动文件
+      try {
+        const key = toNumList(effective(bot, 'ignoreGroups')).join(',')
+        if (key === lastQuarantineKey) return
+      } catch { return }
+      reconcileQuarantineNow()
+    }, 60 * 1000)
+    quarantineTimer.unref?.()
+    try { bot.onDispose?.(() => { if (quarantineTimer) clearInterval(quarantineTimer) }) } catch { /* 老内核 */ }
+    // 启动就对齐一次（并记下当前名单，避免首轮误搬）
+    try { lastQuarantineKey = toNumList(effective(bot, 'ignoreGroups')).join(','); reconcileQuarantineNow() } catch { /* 忽略 */ }
+
     bot.on('pre-gate', (ev) => {
       // 主人身份以**内核**为准（runtime.adminQq → bot.core.adminQq）。
       // ⚠️ 这里只允许「补齐为 true」，绝不能把内核判定改小：
