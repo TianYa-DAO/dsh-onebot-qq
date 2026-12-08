@@ -1,27 +1,24 @@
 # dsh-onebot-qq
 
-DSH插件式的QQ机器人，经 [NapCat](https://napcat.napneko.icu/) 的 OneBot v11 协议收发消息。
-微内核 + 可插拔子插件，**Linux / Windows通用**，装完在控制台填几项就能用。
+DSH 插件式 QQ 机器人，经 OneBot v11 收发消息 —— 协议端可换：任意 OneBot v11 实现都行（如 SnowLuma、OneBot 等）。
+微内核 + 可插拔子插件，**Linux / Windows 通用**，装完在控制台填几项就能用。
 
 ![license](https://img.shields.io/badge/license-MIT-blue) ![node](https://img.shields.io/badge/node-%3E%3D22-green) ![dsh](https://img.shields.io/badge/dsh-%3E%3D0.2.1--rc.2-7c3aed)
 
-> **先读**：[`docs/README.md`](docs/README.md)（功能手册总览：按「我要做什么」找文档 + 全部功能索引）。
-> 日常用：[`docs/使用说明书.md`](docs/使用说明书.md)（安装 → 连接 → 各功能怎么用 → 人设怎么写）。
-> 想自己装：本文「安装」；只想让 DSH 帮你装：把 [`docs/安装与卸载.md`](docs/安装与卸载.md)（Windows 用 [`docs/Windows安装.md`](docs/Windows安装.md)）整份甩给它。
+> **先读**：[`docs/README.md`](docs/README.md)（功能手册总览：按任务找文档 + 全部功能索引）。
+> 日常用：[使用说明书](docs/使用说明书.md)；想自己装：[安装与卸载](docs/安装与卸载.md)（Windows 用 [Windows 安装](docs/Windows安装.md)）。
 
 ## 特性
 
 | 能力 | 说明 |
 |---|---|
 | **DSH 原生插件** | `dsh.bundle.patch` 随包声明、一行挂载；纯 in-process，无独立进程 / systemd |
-| **高可塑性** | 想要什么功能自己向DSH许愿 |
-| **微内核 + 自带 13 个子插件** | 门禁唤醒 / 命令 / 文件 / 人设句池 / 入群欢迎 / 生图 / 链接解析 / 表情包 / 简易群记忆 + 4 个可选（防刷屏 / 私聊好友门禁 / 看视频 / 看视频链接）；目录自动发现，坏一个不影响其他 |
+| **微内核 + 13 个子插件** | 门禁唤醒 / 消息监测 / 命令 / 文件 / 人设句池 / 入群欢迎 / 生图 / 链接解析 / 表情包 / 群记忆 / 随机梗图 / 防刷屏 / 私聊好友门禁；目录自动发现，坏一个不影响其他 |
 | **唯一出站口** | 文本只走 `deliver()`、媒体只走 `sendMedia()`；自动抽 `[AT:]` → 六项脱敏 → 插件装饰 → 发送 + 留档 |
-| **QQ 控制台** | 16 个页签、配置热改（原子写 + 备份 + 回滚）；子插件↔页面 1:1；低频配置集中「其他」页，全部带悬停解释 |
-| **开箱人设** | 内置「蓝色大肥鱼」+ `_模板.md`，首次启动自动投递；唤醒词与人设词合并生效，控制台可增删 |
-| **QQ 侧能力** | 收发图片、生图/图生图（`openai-images` / `openai-chat`）、群头像、表情包自动收集、入群欢迎、群记忆注入、可选链接解析 |
+| **QQ 控制台** | 含消息监测规则专页、配置热改（原子写 + 备份 + 回滚）；子插件 ↔ 页面 1:1 |
+| **开箱人设** | 内置「蓝色大肥鱼」+ `_模板.md`，首次启动自动投递；唤醒词与人设词合并生效 |
+| **QQ 侧能力** | 收发图片、生图/图生图、群头像、表情包采集（默认关闭）、入群欢迎、群记忆注入、可选链接解析 |
 | **跨平台** | 路径 / 临时目录 / CQ 文件引用 / 原子写 / 人设软链降级全在 `platform/` 收口 |
-| **高扩展性** | 同“可塑性” |
 
 ## 前置要求
 
@@ -29,58 +26,64 @@ DSH插件式的QQ机器人，经 [NapCat](https://napcat.napneko.icu/) 的 OneBo
 |---|---|
 | Node.js | `>= 22` |
 | DSH | `>= 0.2.1-rc.2 < 0.3.0`（`engines.dsh` 声明） |
-| NapCat | QQNT 客户端 + OneBot v11；需开启**正向 WebSocket** 与 **HTTP API** |
-| QQ 号 | NapCat 登录用（建议小号）；机器人靠它收发消息 |
+| 协议端（任选其一） | 任意 **OneBot v11** 实现；需开启**正向 WebSocket**（常见默认 3001）与 **HTTP API**（常见默认 3000），见 [安装与卸载 §二](docs/安装与卸载.md#二准备协议端onebot-v11) |
+| QQ 号 | 协议端登录用（建议小号） |
 
 ## 安装
-
-### ① 装插件（三选一）
 
 ```bash
 # GitHub（推荐）
 dsh plugin --profile web add github:YUsaltyfish/dsh-onebot-qq
 
-# 本地 tgz（npm pack 产物）
-dsh plugin --profile web add /abs/path/dsh-onebot-qq-0.1.1.tgz
+# 本地 tgz
+dsh plugin --profile web add /abs/path/dsh-onebot-qq-0.1.2.tgz
 
-# 本地目录（改代码立刻生效）
+# 本地目录（link 不复制源码；改代码后需插件重载或重启）
 dsh plugin --profile web add link:/abs/path/dsh-onebot-qq
 ```
 
-也可以在 DSH 桌面端的「设置 → 插件」里填 GitHub 仓库地址安装。
+也可以在 DSH 桌面端「设置 → 插件」里填仓库地址安装。完整步骤、升级、卸载、回滚见 [安装与卸载](docs/安装与卸载.md)。
 
-> 装完还要「建数据目录 → 启动 → 控制台新手向导连 NapCat」才算跑通：完整步骤、升级、卸载、回滚见 [`docs/安装与卸载.md`](docs/安装与卸载.md)；Windows 见 [`docs/Windows安装.md`](docs/Windows安装.md)。
+> **可选**：配套插件 `dsh-onebot-qq-opsgate` 可把 `ops_*` / agent-team / MCP 等全局工具从 QQ 会话摘掉（必须装在 `dsh-onebot-qq` 之后）。不装也能用，只是 QQ 会话工具面更大、token 消耗略增，见 [安装与卸载 §三](docs/安装与卸载.md#可选qq-线工具门挡住全局工具)。
 
-> **可选**：想让 QQ 线连**全局工具**（`ops_*` / agent-team / MCP 资源）也挡住，再装配套的独立插件 `dsh-onebot-qq-opsgate`：
-> `dsh plugin --profile web add github:YUsaltyfish/dsh-onebot-qq-opsgate`（必须装在 `dsh-onebot-qq` 之后）。
-> 不装也能正常用，只是 QQ 会话的工具面更大，token消耗略微增加，可能导致群聊天时调用不该用的工具而产生风险。详见 [`docs/安装与卸载.md`](docs/安装与卸载.md)。
+## 快速开始
 
-> **可选**：「看视频 / 看视频链接」需要另跑一个本地解析侧车（ffmpeg 抽帧，独立服务）；不装也完全不影响聊天，只是视频/链接按普通消息处理。
-
-## 快速开始（4 步）
-
-1. NapCat 登录 QQ，开启 WebSocket（默认 `ws://127.0.0.1:3001`）与 HTTP（默认 `http://127.0.0.1:3000`），记下 token（可空）。
-2. DSH 设置 →「QQ 控制台」→「NapCat 连接」填地址/token → 点「测试 NapCat 连接」。
+1. 协议端登录 QQ，开启 WebSocket（默认 `ws://127.0.0.1:3001`）与 HTTP（默认 `http://127.0.0.1:3000`），记下 token。
+2. DSH 设置 →「QQ 控制台」→「OneBot 连接」页填地址 / token →「测试 OneBot 连接」。
 3. 「群聊」页顶部填**主人 QQ**（必填）→ 保存后自动连接。
 4. 在 QQ 里 @ 机器人（或私聊）→ 有回复即可用。
 
-> 首次启动缺 `adminQq` 会进入「待配置模式」：控制台和工具可用、不连 NapCat，填完自动连接。
+> 首次启动缺 `adminQq` 会进入「待配置模式」：控制台和工具可用、不连协议端，填完自动连接。
 
 ## 控制台与人设
 
-- **控制台**集成在 DSH 内置设置页，可配置程度高：16 个页签、热改即生效。
-- **人设**可以直接让 AI 照随包的 `personas/_模板.md` 写一份；优秀程度看用心程度，推荐让模型多用示范对话。
+- **控制台**集成在 DSH 内置设置页，生效时机按字段区分，见 [配置参考·热改说明](docs/配置参考.md#热改说明)。
+- **内置运维**：离线自检无需扩展；缓存清理和配置备份去重先预演再确认，见 [内置运维说明](<docs/运维接口.md>)。
+- **人设**可以让 AI 照随包的 `personas/_模板.md` 写一份，推荐让模型多写示范对话。
+
+## 可选：解析侧车（链接解析）
+
+`link-parser` 默认关闭：开启后将 B 站 / 抖音链接解析为视频、图集发到群里；缺侧车时交模型按链接文字处理。
+
+侧车是你自己部署的独立 HTTP 服务（本仓库不附带），默认监听本机 `3972`，实现 `POST /parse`：
+
+```jsonc
+// 请求
+{ "url": "https://b23.tv/xxxx", "session": "会话标识（可忽略）", "limit": 9 }
+// 响应
+{
+  "media":   [ { "path": "/tmp/xxx.mp4", "kind": "video", "size": 1234567 } ],
+  "skipped": [ { "reason": "too_big", "cover": "/tmp/cover.jpg" } ]   // 可选
+}
+```
+
+`kind` 取 `video` / `image`；`path` 必须是本机真实文件。视频没合流成功时用 `skipped[].cover` 先发封面。
+侧车需要 ffmpeg / 下载器（`yt-dlp` 等，抖音通常要 cookie）。开启：控制台「链接解析」页填侧车地址（配置键 `pluginConfig.link-parser.parserUrl`）；地址留空 = 不解析。
+跨机部署时响应里的媒体路径必须在 DSH 进程内可读，且协议端能读到同一路径；勿把侧车暴露到公网。插件侧另有 `maxBytes` 上限（默认 100MB）。
 
 ## 文档
 
-| 文档 | 内容 |
-|---|---|
-| [`docs/README.md`](docs/README.md) | **功能手册总览（先看这个）**：按任务找文档 + 全部功能索引 |
-| [`docs/使用说明书.md`](docs/使用说明书.md) | 功能怎么用：控制台、生图、表情、群记忆、人设与句池 |
-| [`docs/安装与卸载.md`](docs/安装与卸载.md) | 安装 / 首次配置 / 升级 / 卸载 / 回滚 |
-| [`docs/开发指南.md`](docs/开发指南.md) | 架构与子插件 SDK（贡献者 / 二次开发必读） |
-
-其余文档（Windows、配置参考、排错、运维接口）统一从 [功能手册总览](docs/README.md) 进。
+全部文档从 [功能手册总览](docs/README.md) 进；核心三份：[使用说明书](docs/使用说明书.md)、[安装与卸载](docs/安装与卸载.md)、[配置参考](docs/配置参考.md)。
 
 ## 隐私
 
@@ -93,7 +96,7 @@ dsh plugin --profile web add link:/abs/path/dsh-onebot-qq
 
 ---
 
-> ⚠️ 请注意：本项目的主要贡献来自于蓝色大肥鱼——本人由于能力限制，仅通过不断“压力”大肥鱼来进行代码编写和部分细节调整。因此也诚邀同好者共同测试和维护。
+> ⚠️ 本项目主要贡献来自蓝色大肥鱼；本人能力有限，仅通过不断「压力」它来完成代码编写与细节调整。欢迎同好共同测试和维护。
 
 > [!WARNING]
 > 本插件和文档由 AI 生成，内容仅供参考，请仔细甄别。

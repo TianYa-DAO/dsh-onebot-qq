@@ -35,12 +35,11 @@ window.__ModuleLoader__.load({
 
 		// ═══════════ 页内标签页（2026-10-18 起：一项功能一页）═══════════
 		// 固定页：总览 / 运维 / 群聊 / 子插件 / 群记忆；
-		// 功能页：后端 CONTROLS 的每个 group 自动成一页（顺序 = 后端首次出现的顺序）——
-		//   现在 = NapCat 连接 / 消息设置 / 主动接话 / 回话 / 生图 / 表情包 / 链接解析。
-		//   ⇒ 以后加一组开关：group 写新名字就自动多一页，前端不用改。
+		// 功能页由后端最终可见控件的 group 生成；已隐藏的兼容字段不会产生页面。
+		// OneBot 连接、主动接话等专用页单独挂载，其余使用通用分组页。
 		// PERSONA_GROUPS（默认空）：如有分组要跟着「人设」显示在总览页，由 schema.personaGroups 指定。
 		// 数据（schema / status / msg / busy / confirmBox）由**外壳统一持有**再往下传：
-		// ① 避免每个标签页各拉一遍 status（status 里要 spawnSync 查四个服务，拉 6 次很浪费）；
+		// ① 避免每个标签页各拉一遍 status（共享同一份健康状态与配置快照）；
 		// ② 操作反馈（消息行）和二次确认弹窗做成**跨标签页共用**，切页不丢。
 		// 标签页组件只负责"渲染自己那一块"，不自己取数。
 
@@ -104,6 +103,59 @@ window.__ModuleLoader__.load({
 			])
 		}
 
+		/** 私聊名单：每次只添加一个 QQ，数字数组仍经通用 set 保存。 */
+		function PrivateChatsEditor(props) {
+			const { control: c, busy, run, call } = props
+			const { useState, useRef } = react
+			const [qq, setQq] = useState('')
+			const [note, setNote] = useState('')
+			const [saving, setSaving] = useState(false)
+			const pending = useRef(false)
+			const ids = Array.isArray(c.value) ? c.value.map(Number) : []
+			const blocked = busy || saving
+			const save = async (value, added) => {
+				if (busy || pending.current) return
+				pending.current = true
+				setSaving(true); setNote('')
+				try {
+					await run(added ? `添加私聊 QQ ${added}` : '移除私聊 QQ', async () => {
+						const result = await call('set', { key: c.key, value })
+						// run 会吞错误，必须在真实写入确认后才清空输入。
+						if (!result || result.ok !== true) throw new Error((result && result.error) || '保存未确认')
+						if (added) setQq('')
+						return result
+					})
+				} catch (e) { setNote(`保存失败：${e.message}`) }
+				finally { pending.current = false; setSaving(false) }
+			}
+			const add = () => {
+				if (blocked || pending.current) return
+				const value = qq.trim()
+				if (!/^\d{1,12}$/.test(value) || Number(value) <= 0) { setNote('请输入一个 1–12 位正整数 QQ 号'); return }
+				const id = Number(value)
+				if (ids.includes(id)) { setNote(`QQ ${id} 已在名单里`); return }
+				return save([...ids, id], id)
+			}
+			return h('div', { key: c.key, title: String(c.hint || '').replace(/\*\*/g, '') }, [
+				h('div', { key: 'row', style: S.row }, [
+					h('span', { key: 'label', style: S.label }, c.label),
+					...ids.map((id) => h('span', { key: id, style: S.chip }, [
+						String(id),
+						h('button', { key: 'remove', type: 'button', style: S.btn, disabled: blocked,
+							'aria-label': `移除私聊 QQ ${id}`, onClick: () => !blocked && save(ids.filter((x) => x !== id)) }, '×'),
+					])),
+					h('input', { key: 'input', style: S.input, value: qq, placeholder: 'QQ 号', inputMode: 'numeric', disabled: blocked,
+						onChange: (e) => { setQq(e.target.value); setNote('') },
+						onKeyDown: (e) => {
+							if (e.key !== 'Enter' || e.isComposing || (e.nativeEvent && e.nativeEvent.isComposing) || e.keyCode === 229) return
+							e.preventDefault(); return add()
+						} }),
+					h('button', { key: 'add', type: 'button', style: S.btn, disabled: blocked || !qq.trim(), onClick: add, 'aria-label': '添加私聊 QQ' }, '+'),
+				]),
+				note ? h('div', { key: 'note', style: S.msg }, note) : null,
+			])
+		}
+
 		/** 开关行（支持 bool / enum / str / group / int / float / text；info = 整行说明块） */
 		function ctrlRow(c, api) {
 			const { busy, run, call, setMsg } = api
@@ -121,6 +173,7 @@ window.__ModuleLoader__.load({
 			}
 			// 群唤醒词：老款「填空 + 添加」交互（存储仍是 config 的文本行格式；不用多行文本框）
 			if (c.key === 'gate-wake.keywords') return h(WakeWordsEditor, { key: c.key, ...api })
+			if (c.type === 'qq-list') return h(PrivateChatsEditor, { key: c.key, ...api, control: c })
 			// 悬停解释（2026-10-11）：和「群记忆」标签页同一套 UX —— 整行 title + 行尾 ⓘ
 			const renderInput = () => {
 				if (c.type === 'bool') {
@@ -170,7 +223,10 @@ window.__ModuleLoader__.load({
 							if (isSecret && raw === '') return // 秘密字段留空 = 不改
 							if (!isSecret && raw === initStr.trim()) return
 							const nextVal = c.type === 'group' ? raw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean) : raw
-							run(isSecret ? `${c.label} 已更新` : `${c.label} = ${raw || '(空)'}`, () => call('set', { key: c.key, value: nextVal }))
+							const input = e.target
+							const pending = run(isSecret ? `${c.label} 已更新` : `${c.label} = ${raw || '(空)'}`, () => call('set', { key: c.key, value: nextVal }))
+							// 保存失败（校验不过/被拒）时把输入框还原成当前生效值，别让框里挂着一个"看起来已保存"的错值
+							pending.then((ok) => { if (!ok) input.value = isSecret ? '' : initStr })
 						},
 					})
 				}
@@ -223,7 +279,7 @@ window.__ModuleLoader__.load({
 			])
 		}
 
-		/** 某一组开关（后端 group 相同的一行行开关；群聊 / 回话 / 生图… 各功能页共用） */
+		/** 某一组开关（后端 group 相同的一行行开关；群聊 / 消息设置 / 生图… 各功能页共用） */
 		function SwitchGroup(props) {
 			const { schema, group, ...api } = props
 			const list = (schema.controls || []).filter((c) => c.group === group)
@@ -236,15 +292,14 @@ window.__ModuleLoader__.load({
 
 		// 各功能页顶部的「跨页指路」：只有会让人找不到开关的地方才写一行，别堆说明。
 		const GROUP_NOTES = {
-			'主动接话': '这里是「没人叫也偶尔接一句」的频率和回话风格；每个群还要在「群聊」页勾「允许主动接话」——两处都开才生效。\n'
-				+ '顶部三个档位按钮只是一键填好下面的数字，之后还能随便细调；进阶项收在下面的「高级」按钮里。\n'
-				+ '最下面「最近状态」能看到本小时用了几次、上一次模型接没接 —— 调参就看那一行。',
-			'其他': '这里是低频 / 高级配置，按来源分组：权限（主人 QQ）、门禁（屏蔽群 / 群内黑名单 / 白名单 / 全局允许用户）、\n'
+			'主动接话': '群聊、私聊共用小时级随机间隔；群逐群允许，私聊明确名单。最近状态显示各会话下次机会与连续未回复次数。',
+			'其他': '这里是低频 / 高级配置，按来源分组：门禁（屏蔽群 / 群内黑名单 / 白名单 / 全局允许用户）、\n'
 				+ '文件（入站落盘目录）、发图（可发图片目录白名单）、头像（缓存目录与时长）。\n'
-				+ '平时不用动；每一项都有详细悬停解释。门禁类在「群聊」页每张群卡片上也有同样的开关，改哪边都一样。',
+				+ '平时不用动；每一项都有详细悬停解释。门禁类在「群聊」页每张群卡片上也有同样的开关，改哪边都一样。\n'
+				+ '主人 QQ 在「群聊」页顶部，是唯一入口。',
 		}
 
-		/** 单个功能分组页（消息设置 / 回话 / 生图 / 表情包 / 链接解析…） */
+		/** 单个功能分组页（消息设置 / 生图 / 表情包 / 链接解析…） */
 		function GroupTab(props) {
 			const { group, ...api } = props
 			return h('div', null, [
@@ -255,7 +310,7 @@ window.__ModuleLoader__.load({
 
 		// 新手向导里可一键处理的两项（其余项只显示 hint；人设安装时已自动投递）
 		const WIZARD_ACTIONS = {
-			napcat: { id: 'napcat-check', label: '测试连接' },
+			onebot: { id: 'onebot-check', label: '测试连接' },
 			imagegen: { id: 'imagegen-check', label: '检查生图' },
 		}
 
@@ -272,36 +327,36 @@ window.__ModuleLoader__.load({
 			const onboarding = Array.isArray(status.onboarding) ? status.onboarding : []
 			const fmtCheck = (ts) => { try { return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) } catch { return '' } }
 			return h('div', null, [
-				// ═══ 待配置模式提示条（首次安装还没填主人 QQ / NapCat 时最醒目）═══
+				// ═══ 待配置模式提示条（首次安装还没填主人 QQ / 协议端时最醒目）═══
 				(meta && meta.configReady === false)
 					? h('div', {
 						key: 'needcfg',
 						style: { padding: '8px 10px', borderRadius: 8, background: '#fef3c7', color: '#92400e', fontSize: 13, marginBottom: 8, lineHeight: 1.5 },
-					}, '⚠️ 还没完成必填配置（主人 QQ / NapCat），按下面清单填完即可')
+					}, '⚠️ 还没完成必填配置（主人 QQ / OneBot 协议端），按下面清单填完即可')
 					: null,
 
-				// ═══ QQ 掉线提醒：NapCat WS 还连着，但 QQ 服务端往返探测失败（get_stranger_info）═══
-				(health.napcatLinked && health.qqLoggedIn === false)
+				// ═══ QQ 掉线提醒：OneBot WS 还连着，但 QQ 服务端往返探测失败（get_stranger_info）═══
+				(health.onebotLinked && health.qqLoggedIn === false)
 					? h('div', {
 						key: 'qqoffline',
 						style: { padding: '8px 10px', borderRadius: 8, background: '#fee2e2', color: '#991b1b', fontSize: 13, marginBottom: 8, lineHeight: 1.5 },
-					}, '🔴 QQ 账号已掉线（NapCat WS 还连着）：机器人现在收发不到消息。请打开 NapCat WebUI 重新登录；'
+					}, '🔴 QQ 账号已掉线（OneBot 连接还在）：机器人现在收发不到消息。请打开协议端自带 WebUI 重新登录（端口见各实现文档，本机在用的 SnowLuma 默认 :5099）；'
 						+ (health.qqLoginError ? `原因：${health.qqLoginError}` : '登录后本页约 5 秒自动恢复。') + ' 也可点「检查 QQ 登录」立即重试。')
 					: null,
 
 				h('div', { style: S.row, key: 'hc' }, [
 					h('span', { style: S.badge(health.dshLinked), key: 'd' }, `DSH ${health.dshLinked ? '已连' : '断开'}`),
-					h('span', { style: S.badge(health.napcatLinked && !health.napcatStale), key: 'n' }, `NapCat ${health.napcatLinked && !health.napcatStale ? '在线' : '异常'}`),
+					h('span', { style: S.badge(health.onebotLinked && !health.onebotStale), key: 'n' }, `OneBot ${health.onebotLinked && !health.onebotStale ? '在线' : '异常'}`),
 					h('span', {
 						style: S.badge(health.qqLoggedIn === true), key: 'q',
 						title: health.qqLoginError || '',
-					}, health.napcatLinked
+					}, health.onebotLinked
 						? (health.qqLoggedIn === true ? 'QQ 已登录' : (health.qqLoggedIn === false ? 'QQ 未登录' : 'QQ 检查中'))
 						: 'QQ 未知'),
 					h('button', {
 						key: 'ql', style: S.btn, disabled: busy,
-						title: '主动调用 get_stranger_info 验证 QQ 是否真的在线（NapCat 缓存的登录信息可能过期）',
-						onClick: () => run('检查 QQ 登录', () => call('action', { id: 'napcat-check' })),
+						title: '主动调用 get_stranger_info 验证 QQ 是否真的在线（协议端缓存的登录信息可能过期）',
+						onClick: () => run('检查 QQ 登录', () => call('action', { id: 'onebot-check' })),
 					}, '检查 QQ 登录'),
 					health.qqLoginCheckedAt
 						? h('span', { key: 'qt', style: { opacity: .6, fontSize: 12 } }, `最近检查 ${fmtCheck(health.qqLoginCheckedAt)}`)
@@ -396,7 +451,7 @@ window.__ModuleLoader__.load({
 											title: (a.confirm && a.confirm.title) || `⚠️ 确认执行「${a.label}」？`,
 											lines: (p.previewLines && p.previewLines.length) ? p.previewLines : [p.message || '（预演没有输出）'],
 											okLabel: (a.confirm && a.confirm.okLabel) || '确认执行',
-											onOk: () => run(a.label, () => call('action', { id: a.id, confirm: true })),
+											onOk: () => run(a.label, () => call('action', { id: a.id, confirm: true, ...(p.previewToken ? { previewToken: p.previewToken } : {}) })),
 										})
 									}).catch((e) => setMsg(`${a.label} ✗ ${e.message}`))
 										.finally(() => setBusy(false))
@@ -418,16 +473,17 @@ window.__ModuleLoader__.load({
 			])
 		}
 
-		// ═══════════ 标签页②：NapCat 连接（状态 + 连接测试 + 连接配置；登录/扫码交给 NapCat 自带 WebUI）═══════════
+		// ═══════════ 标签页②：OneBot 连接（状态 + 连接测试 + 连接配置；登录/扫码交给协议端自带 WebUI）═══════════
 		// 状态与总览**同一来源**（ConsoleShell 的 status，5 秒轮询）。
-		function NapCatTab(props) {
-			const { call, refresh, status, busy } = props
+		function OneBotTab(props) {
+			const { call, refresh, status, busy, setBusy } = props
+			const callModel = react.useCallback((op, payload) => call('memory', { op, ...payload }), [call])
 			const { useState } = react
 			const [note, setNote] = useState('')
 			const [busyLocal, setBusyLocal] = useState(false)
 			const health = (status && status.health) || {}
-			const nap = (status && status.napcat) || {}
-			const linked = Boolean(health.napcatLinked)
+			const nap = (status && status.onebot) || {}
+			const linked = Boolean(health.onebotLinked)
 			const selfId = nap.selfId || health.selfId || ''
 			const nick = health.selfNickname || ''
 			const qqLoggedIn = nap.qqLoggedIn ?? health.qqLoggedIn ?? null
@@ -438,7 +494,7 @@ window.__ModuleLoader__.load({
 			const test = async () => {
 				setBusyLocal(true); setNote('')
 				try {
-					const r = await call('action', { id: 'napcat-check' })
+					const r = await call('action', { id: 'onebot-check' })
 					setNote((r && (r.message || r.error)) || '测试完成')
 					await refresh()
 				} catch (e) {
@@ -450,21 +506,22 @@ window.__ModuleLoader__.load({
 				h('div', { style: S.row, key: 'hd' }, [
 					h('span', { style: S.badge(linked), key: 'br' }, `内核 ${linked ? '已连接' : '断开'}`),
 					h('span', { style: S.badge(online), key: 'qq', title: loginErr || '' }, !linked
-						? 'QQ 未知（NapCat 未连接）'
+						? 'QQ 未知（OneBot 未连接）'
 						: online
 							? `QQ 已登录${selfId ? `：${nick || selfId}${nick ? `（${selfId}）` : ''}` : ''}`
 							: (loginUnknown ? 'QQ 检查中' : 'QQ 未登录/已掉线')),
-					h('button', { key: 't', style: S.btn, disabled: busy || busyLocal, onClick: test, title: '测试内核到 NapCat 的连接，并主动 get_login_info 检查 QQ 是否在线' }, '🔌 测试连接 / 检查登录'),
+					h('button', { key: 't', style: S.btn, disabled: busy || busyLocal, onClick: test, title: '测试内核到 OneBot 协议端的连接，并主动 get_login_info 检查 QQ 是否在线' }, '🔌 测试连接 / 检查登录'),
 				]),
 				h('div', { key: 'hint', style: S.msg }, !linked
-					? 'NapCat WS 未连接：先检查 NapCat 是否启动、地址/token 是否正确。'
+					? 'OneBot 连接未建立：先检查协议端是否启动、地址/token 是否正确。'
 					: online
 						? 'QQ 已登录，机器人可以收发消息。状态与总览页同一来源，约 5 秒自动刷新。'
 						: loginUnknown
 							? '正在检查 QQ 登录状态…（每 30 秒自动检查一次，也可点上面按钮立即检查）'
-							: `QQ 未登录/已掉线${loginErr ? `：${loginErr}` : ''}。请用 NapCat 自带 WebUI 扫码 / 密码登录（默认 http://127.0.0.1:6099，端口以你的 NapCat 配置为准）；登录后本页与总览会自动更新。`),
+							: `QQ 未登录/已掉线${loginErr ? `：${loginErr}` : ''}。请用协议端自带的 WebUI 扫码 / 密码登录（端口见各实现文档，本机在用的 SnowLuma 默认 http://127.0.0.1:5099）；登录后本页与总览会自动更新。`),
 				note ? h('div', { key: 'note', style: S.msg }, note) : null,
-				h(SwitchGroup, Object.assign({}, props, { key: 'sw', group: 'NapCat 连接' })),
+				h(SwitchGroup, Object.assign({}, props, { key: 'sw', group: 'OneBot 连接' })),
+				h(MemoryModelPicker, { key: 'model', scope: 'chat', call: callModel, busy, setBusy }),
 			])
 		}
 
@@ -711,36 +768,68 @@ window.__ModuleLoader__.load({
 		}
 
 		// ═══════════ 标签页③：主动接话（没人叫时偶尔接一句 + 回话风格；进阶项折叠）═══════════
-		// 给一般用户看的：三档按钮 + 几个概率 + 一行"最近接没接"的状态；语境权重等进阶项收在「高级」按钮里。
-		const REPLY_PRESETS = [
-			{ id: 'quiet', label: '安静', hint: '每小时最多主动接话 1 次；只在特别值得接的时候开口' },
-			{ id: 'semi', label: '适中（推荐）', hint: '每小时最多 3 次；看群里聊得合适才接' },
-			{ id: 'active', label: '活泼', hint: '每小时最多 6 次；更容易在普通聊天里接话' },
-		]
+		// 群聊、私聊只用一套随机窗；语境权重等进阶项折叠。
 		function ReplyModeTab(props) {
 			const { schema, status, busy, run, call } = props
 			const { useState } = react
 			const [showAdv, setShowAdv] = useState(false)
+			// 「连续对话」这类具名折叠块：每个 section 一个开合状态，默认收起
+			const [openSec, setOpenSec] = useState({})
 			const all = ((schema && schema.controls) || []).filter((c) => c.group === '主动接话')
-			const controls = all.filter((c) => !c.advanced)
-			const advanced = all.filter((c) => c.advanced)
+			// 三类：普通项 / 具名折叠块（如「连续对话」）/ 高级项
+			const sections = []
+			const controls = []
+			const advanced = []
+			for (const c of all) {
+				if (c.section) {
+					let s = sections.find((x) => x.name === c.section)
+					if (!s) { s = { name: c.section, rows: [] }; sections.push(s) }
+					s.rows.push(c)
+				} else if (c.advanced) advanced.push(c)
+				else controls.push(c)
+			}
 			const reply = (status && status.reply) || null
 			const fmtTime = (ts) => { try { return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) } catch { return '?' } }
 			const groups = (reply && Array.isArray(reply.groups)) ? reply.groups : []
+			const privateChats = (reply && Array.isArray(reply.privateChats)) ? reply.privateChats : []
+			const privateSilencePaused = all.some((c) => c.key === 'pacing.reply.silenceEnabled' && c.value === false)
+			// 是否处于时段内只信后端调度状态，不在浏览器另算一套时间。
+			const quietHours = reply && reply.quietHours
+			const quietActive = !!(quietHours && quietHours.active)
+			const interval = (reply && reply.interval) || {}
+			const hours = (field, fallback) => Number.isFinite(interval[field]) ? Math.round(interval[field] / 3600) / 1000 : fallback
+			const fmtDateTime = (ts) => {
+				const date = new Date(ts)
+				return ts && Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN', { hour12: false }) : '待安排'
+			}
 			return h('div', null, [
 				h('div', { style: S.msg, key: 'note' },
-					'没人叫它的时候，它也会偶尔自己接一句。先选个档位，下面还能细调；'
-					+ '每个群还要在「群聊」页勾「允许主动接话」。'),
-				h('div', { style: S.group, key: 'pt' }, '快速档位'),
-				h('div', { style: S.row, key: 'presets' }, REPLY_PRESETS.map((m) => h('button', {
-					key: m.id, style: S.btn, disabled: busy, title: m.hint,
-					onClick: () => run(`主动接话 → ${m.label}`, () => call('action', { id: 'reply-preset', preset: m.id })),
-				}, m.label))),
+					'群聊、私聊共用「允许主动接话」总开关。群聊还要在「群聊」页勾选；'
+					+ '私聊只对下面的 QQ 名单生效，默认不主动找任何人。群聊、私聊共用一套随机间隔。'
+					+ '修改间隔或免打扰策略会重新安排一次，刷新页面不会重抽。下次时间只是最早机会，不保证发送。'),
 				h('div', { style: S.msg, key: 'ph' },
 					reply && reply.enabled
-						? `当前：每小时最多 ${reply.hourlyMax} 次 · 实际间隔 ≥ ${Math.round((reply.minGapMs || 0) / 60000)} 分钟 · 语境门槛 ${Math.round((reply.threshold || 0) * 100)} 分`
-						: '当前：主动接话关着（上面「允许主动接话」打开即可）'),
+						? `当前：主动接话已开启；正常 ${hours('minMs', 1)}–${hours('maxMs', 4)} 小时，未回复 ${hours('unansweredMinMs', 4)}–${hours('unansweredMaxMs', 10)} 小时，持续未回复退避上限 ${hours('maxBackoffMs', 24)} 小时。`
+						: '当前：群聊、私聊主动接话都关着（打开「允许主动接话」后再配置名单）'),
+				quietHours ? h('div', { style: S.msg, key: 'quiet-status' },
+					quietActive
+						? '当前免打扰：群聊主动接话、群聊续聊和私聊找话已暂停；正常回复不受影响。'
+						: quietHours.enabled === false ? '主动接话免打扰已关闭。' : '当前不在免打扰时段。') : null,
 				...controls.map((c) => ctrlRow(c, props)),
+				// ═══ 具名折叠块（如「连续对话」）：和「高级」一样的按钮，但独立成栏、默认收起 ═══
+				...sections.map((sec) => {
+					const open = !!openSec[sec.name]
+					return h('div', { key: 'sec:' + sec.name }, [
+						h('div', { style: S.row, key: 'hd' }, [
+							h('button', {
+								key: 'b', style: S.btn, disabled: busy,
+								title: `共 ${sec.rows.length} 项 —— 默认收起，点开调整`,
+								onClick: () => setOpenSec({ ...openSec, [sec.name]: !open }),
+							}, (open ? '▾ ' : '▸ ') + sec.name + (open ? '（收起）' : '（展开）')),
+						]),
+						open ? h('div', { key: 'body' }, sec.rows.map((c) => ctrlRow(c, props))) : null,
+					])
+				}),
 				// ═══ 进阶项：默认收起，点一下展开、再点收起 ═══
 				h('div', { style: S.row, key: 'adv' }, [
 					h('button', {
@@ -756,15 +845,28 @@ window.__ModuleLoader__.load({
 						? groups.map((g) => h('div', { style: S.row, key: 'sg' + g.groupId }, [
 							h('span', { style: S.label, key: 'l' }, `群 ${g.groupId}`),
 							h('span', { key: 'v', style: S.msg },
-								`本小时 ${g.used}/${g.max} 次`
+								`连续未回复 ${g.unanswered || 0} 次`
+								+ ` ｜ 下次机会 ${!reply.enabled ? '总开关已关闭' : quietActive ? '免打扰中' : fmtDateTime(g.nextAt)}`
 								+ (g.lastAt
-									? ` ｜ 上次 ${fmtTime(g.lastAt)} ${g.lastSent === true ? '已接话' : (g.lastSent === false ? '模型判断没接' : '')}`
+									? ` ｜ 上次 ${fmtDateTime(g.lastAt)} ${g.lastSent === true ? '已接话' : (g.lastSent === false ? '未发送' : '')}`
 									: ' ｜ 还没触发过')),
 						]))
 						: h('div', { style: S.msg, key: 'empty' }, '还没有允许主动接话的群 —— 去「群聊」页勾一下。'),
+					h('div', { style: S.group, key: 'private-title' }, '私聊状态'),
+					privateChats.length
+						? privateChats.map((p) => h('div', { style: S.row, key: p.chatKey || 'private:' + p.userId }, [
+							h('span', { style: S.label, key: 'l' }, `私聊 QQ ${p.userId || String(p.chatKey || '').replace(/^private:/, '')}`),
+							h('span', { key: 'v', style: S.msg },
+								`连续未回复 ${p.unanswered || 0} 次`
+								+ ` ｜ 下次机会 ${!reply.enabled ? '总开关已关闭' : quietActive ? '免打扰中' : privateSilencePaused ? '冷场找话已暂停' : fmtDateTime(p.nextAt)}`
+								+ (p.lastAt
+									? ` ｜ 上次 ${fmtDateTime(p.lastAt)} ${p.lastSent === true ? '已找话' : (p.lastSent === false ? '未发送' : '')}`
+									: ' ｜ 还没触发过')),
+						]))
+						: h('div', { style: S.msg, key: 'private-empty' }, '还没有允许主动找话的私聊；在上面填写 QQ 名单，留空就不发。'),
 					(reply.recent && reply.recent.length)
 						? h('div', { style: S.msg, key: 'recent' }, '最近：' + reply.recent
-							.map((r) => `${fmtTime(r.at)} 群${r.groupId} ${r.sent ? '已接' : '没接'}${r.reason === 'silence' ? '（冷场找话）' : ''}`)
+							.map((r) => `${fmtTime(r.at)} ${r.isGroup === false || String(r.chatKey || '').startsWith('private:') ? '私聊' + (r.userId || String(r.chatKey).replace(/^private:/, '')) : '群' + r.groupId} ${r.sent ? '已接' : '没接'}${r.reason === 'silence' ? '（冷场找话）' : ''}`)
 							.join('；'))
 						: null,
 				]) : null,
@@ -802,13 +904,116 @@ window.__ModuleLoader__.load({
 			])
 		}
 
+		function MonitorRuleCard({ rule, index, count, disabled, update, remove, move }) {
+			const field = (key, label, type) => h('label', { key, style: S.row }, [
+				h('span', { key: 'label', style: S.label }, label),
+				h(type === 'textarea' ? 'textarea' : 'input', { key: 'value', 'aria-label': label,
+					style: Object.assign({}, S.input, { width: type === 'textarea' ? '100%' : 220 }),
+					type: type === 'number' ? 'number' : 'text', min: type === 'number' ? 0 : undefined,
+					value: rule[key] == null ? '' : rule[key], disabled,
+					onChange: (e) => update({ [key]: e.target.value }) }),
+			])
+			return h('div', { style: S.card, key: rule.id }, [
+				h('div', { key: 'head', style: S.row }, [
+					h('span', { key: 'id', style: S.label }, `规则 ${index + 1} · ${rule.id}`),
+					h('label', { key: 'enabled' }, [h('input', { type: 'checkbox', checked: rule.enabled, disabled, 'aria-label': '启用规则', onChange: (e) => update({ enabled: e.target.checked }) }), '启用']),
+					...[[ '上移', -1, index === 0 ], [ '下移', 1, index === count - 1 ]].map(([label, delta, edge]) => h('button', { key: label, style: S.btn, disabled: disabled || edge, onClick: () => move(delta) }, label)),
+					h('button', { key: 'delete', style: S.btn, disabled, onClick: remove }, '删除规则'),
+				]),
+				field('name', '规则名称（可选）'),
+				h('label', { key: 'match', style: S.row }, ['匹配方式', h('select', { value: rule.match, disabled, 'aria-label': '匹配方式', onChange: (e) => update({ match: e.target.value }) }, [h('option', { value: 'contains' }, '包含'), h('option', { value: 'exact' }, '完全匹配')])]),
+				field('text', '监听内容'), field('groups', '生效群号（逗号分隔，空＝不生效）'),
+				field('instruction', '触发后指令', 'textarea'), field('cooldownSeconds', '冷却（秒）', 'number'),
+			])
+		}
+
+		function MessageMonitor(props) {
+			const { call, monitorDraft: draft, setMonitorDraft, busy } = props
+			const { useState, useEffect, useRef } = react
+			const [pending, setPending] = useState(false)
+			const [note, setNote] = useState('')
+			const [groupId, setGroupId] = useState('')
+			const [sample, setSample] = useState('')
+			const lock = useRef(false)
+			const sequence = useRef(0)
+			const disabled = busy || pending
+			const decode = (rules) => (rules || []).map((r) => ({ ...r, groups: (r.groups || []).join(', '), cooldownSeconds: (r.cooldownMs == null ? 30000 : r.cooldownMs) / 1000 }))
+			const perform = async (fn) => {
+				if (busy || lock.current) return
+				lock.current = true; setPending(true); setNote('')
+				try { await fn() } catch (e) { setNote(e.message) }
+				finally { lock.current = false; setPending(false) }
+			}
+			const load = () => perform(async () => {
+				const result = await call('monitor', { op: 'list' })
+				if (!result || result.ok !== true) throw new Error((result && result.error) || '读取规则失败')
+				setMonitorDraft({ rules: decode(result.rules), revision: result.revision, enabled: result.enabled !== false, dirty: false })
+			})
+			useEffect(() => { if (draft.rules === null) load() }, [])
+			const change = (rules) => setMonitorDraft({ ...draft, rules, dirty: true })
+			const save = () => perform(async () => {
+				const rules = draft.rules.map((r) => {
+					const groups = String(r.groups).trim().split(/[,，\s]+/).filter(Boolean)
+					if (groups.some((id) => !/^\d{1,12}$/.test(id) || Number(id) <= 0)) throw new Error('群号需要 1–12 位正整数；留空不生效')
+					const cooldownMs = Number(r.cooldownSeconds) * 1000
+					if (String(r.cooldownSeconds).trim() === '' || !Number.isFinite(cooldownMs) || cooldownMs < 0) throw new Error('冷却秒数必须为非负数字')
+					return { id: r.id, name: r.name || '', enabled: r.enabled, match: r.match, text: r.text,
+						groups: [...new Set(groups.map(Number))], instruction: r.instruction, cooldownMs }
+				})
+				const result = await call('monitor', { op: 'save', rules, expectedRevision: draft.revision })
+				if (!result || result.ok !== true) throw new Error(result && result.conflict ? '配置已被其他操作更新；草稿已保留，请核对后重新读取' : (result && result.error) || '保存失败，草稿已保留')
+				setMonitorDraft({ ...draft, rules: decode(result.rules || rules), revision: result.revision, dirty: false }); setNote('规则已保存')
+			})
+			const testSaved = () => perform(async () => {
+				if (!/^\d{1,12}$/.test(groupId.trim()) || Number(groupId) <= 0) throw new Error('请输入有效测试群号')
+				const result = await call('monitor', { op: 'test', group_id: Number(groupId), text: sample })
+				if (!result || result.ok !== true) throw new Error((result && result.error) || '测试失败')
+				const matches = Array.isArray(result.matches) ? result.matches : []
+				setNote([result.message || (matches.length ? '命中已保存规则' : '没有命中已保存规则'),
+					...matches.map((r) => `命中规则：${r.name || r.id}（${r.id}）\n匹配：${r.match === 'exact' ? '完全匹配' : '包含'}\n监听内容：${r.text || ''}\n附加指令：\n${r.instruction || ''}`),
+				].join('\n\n'))
+			})
+			return h('div', null, [
+				h('div', { key: 'hint', style: S.msg }, '仅监听群消息；空群列表不生效，不代表全群。按顺序仅取首条命中规则。测试只使用已保存规则，不保存草稿、不触发模型或发消息，也不消耗冷却。'),
+				h('label', { key: 'enabled', style: S.row }, ['启用消息监测', h('input', {
+					type: 'checkbox', 'aria-label': '启用消息监测', checked: draft.enabled !== false, disabled: disabled || draft.rules === null,
+					onChange: (e) => { const enabled = e.target.checked; return perform(async () => {
+						const result = await call('set', { key: 'message-monitor.enabled', value: enabled })
+						if (!result || result.ok !== true) throw new Error((result && result.error) || '开关保存失败')
+						setMonitorDraft({ ...draft, enabled }); setNote('总开关已保存，规则草稿不变')
+					}) },
+				})]),
+				h('div', { key: 'toolbar', style: S.row }, [
+					h('button', { disabled, style: S.btn, onClick: () => { if (!draft.dirty || window.confirm('重新读取会丢弃未保存草稿，继续？')) return load() } }, '重新读取规则'),
+					h('button', { disabled: disabled || draft.rules === null, style: S.btn, onClick: () => {
+						if (disabled) return
+						let id
+						do { id = `monitor-${Date.now().toString(36)}-${++sequence.current}` } while (draft.rules.some((r) => r.id === id))
+						change([...draft.rules, { id, name: '', enabled: true, match: 'contains', text: '', groups: '', instruction: '', cooldownSeconds: 30 }])
+					} }, '添加规则'),
+					h('button', { disabled: disabled || !draft.dirty, style: S.btn, onClick: save }, '保存全部规则'),
+					h('span', { style: S.msg }, draft.dirty ? '有未保存草稿（切页保留）' : '已保存'),
+				]),
+				...(draft.rules || []).map((rule, index) => h(MonitorRuleCard, { key: rule.id, rule, index, count: draft.rules.length, disabled,
+					update: (patch) => !disabled && change(draft.rules.map((r, i) => i === index ? { ...r, ...patch } : r)),
+					remove: () => !disabled && change(draft.rules.filter((_, i) => i !== index)),
+					move: (delta) => { if (disabled) return; const rules = draft.rules.slice(); const next = index + delta; if (next < 0 || next >= rules.length) return; [rules[index], rules[next]] = [rules[next], rules[index]]; change(rules) },
+				})),
+				h('div', { key: 'test', style: S.row }, [
+					h('input', { 'aria-label': '测试群号', placeholder: '测试群号', value: groupId, disabled, onChange: (e) => setGroupId(e.target.value) }),
+					h('textarea', { 'aria-label': '测试消息', placeholder: '测试消息（使用已保存规则）', value: sample, disabled, onChange: (e) => setSample(e.target.value) }),
+					h('button', { style: S.btn, disabled, onClick: testSaved }, '测试已保存规则'),
+				]), h('div', { key: 'note', style: S.msg }, note),
+			])
+		}
+
 		// 页内标签页定义：固定页（总览 / 运维 / 群聊 / 子插件 / 群记忆）+ 后端每个 group 一页。
 		// 顺序 = CONTROLS 里 group 首次出现的顺序；「群聊」组不单独成页（跟群卡片一起画在「群聊」页里）；
-		// 「NapCat 连接」= NapCatTab（状态/测试 + 连接配置），「入群欢迎」= WelcomeTab（都不是通用 GroupTab）；
+		// 「OneBot 连接」= OneBotTab（状态/测试 + 连接配置），「入群欢迎」= WelcomeTab（都不是通用 GroupTab）；
 		// 「其他」固定排最后（权限/门禁/文件/发图/头像 五组并进去的杂项页）。
 		function tabDefs(schema) {
 			const groups = []
-			const FIXED_LABELS = ['总览', '运维', '群聊', '子插件', '群记忆'] // 固定页同名 group 不另开页
+			const FIXED_LABELS = ['总览', '运维', '群聊', '子插件', '群记忆', '消息监测'] // 固定页同名 group 不另开页
 			const personaGroups = new Set((schema && schema.personaGroups) || [])
 			for (const c of (schema && schema.controls) || []) {
 				if (!c.group || personaGroups.has(c.group) || FIXED_LABELS.includes(c.group) || groups.includes(c.group)) continue
@@ -826,6 +1031,7 @@ window.__ModuleLoader__.load({
 				...groups.map((g) => ({ id: 'group:' + g, label: g, group: g })),
 				{ id: 'plugins', label: '子插件' },
 				{ id: 'memory', label: '群记忆' },
+				{ id: 'monitor', label: '消息监测' },
 			]
 		}
 
@@ -840,6 +1046,8 @@ window.__ModuleLoader__.load({
 			const [confirmBox, setConfirmBox] = useState(null)   // 危险操作二次确认弹窗（跨标签页共用）
 			const [reportBox, setReportBox] = useState(null)     // 一键诊断结果弹窗（报告 + 复制按钮）
 			const [tab, setTab] = useState('overview')
+			// 与 schema/status 轮询隔离，切换标签后仍保留未保存规则。
+			const [monitorDraft, setMonitorDraft] = useState({ rules: null, revision: null, dirty: false })
 
 			// DSH 的 connection.rpc 返回的是 RPC 信封 {ok:true,value} / {ok:false,error}，
 			// 这里统一拆到「内核自己的返回值」；下面所有面板逻辑都按内核的 {ok,...} 形状写。
@@ -911,7 +1119,9 @@ window.__ModuleLoader__.load({
 				fallbackSelect()
 			}
 
+			// 返回 true/false：个别控件（如人设名）失败时要把输入框还原，靠这个判断。
 			const run = async (label, fn) => {
+				let ok = true
 				setBusy(true); setMsg('')
 				try {
 					const r = await fn()
@@ -923,29 +1133,41 @@ window.__ModuleLoader__.load({
 						: `${label} ✓`
 					setMsg(detail)
 					await refresh()
-				} catch (e) { setMsg(`${label} ✗ ${e.message}`) } finally { setBusy(false) }
+				} catch (e) { ok = false; setMsg(`${label} ✗ ${e.message}`) } finally { setBusy(false) }
+				return ok
 			}
 
 			const TABS = tabDefs(schema)
 			const curTab = TABS.find((t) => t.id === tab) || TABS[0]
-			const api = { ctx, call, refresh, run, busy, setBusy, schema, status, msg, setMsg, setConfirmBox, setReportBox }
+			// 配置读不了时（JSON 损坏 / 权限）后端会用内存兜底值渲染，这里明确告知：
+			// 显示的是最后一次成功加载的配置，保存会被拒绝；修好文件后轮询会自动恢复，别重启（坏配置下插件起不来）。
+			const configError = (schema && schema.configError) || (status && status.configError) || ''
+			const configPath = (status && status.meta && status.meta.configPath) || ''
+			const api = { ctx, call, refresh, run, busy, setBusy, schema, status, msg, setMsg, setConfirmBox, setReportBox, monitorDraft, setMonitorDraft }
 
 			const body = (!schema || !status)
 				? h('div', { style: S.msg, key: 'loading' }, msg || '读取中…')
 				: curTab.id === 'overview' ? h(TabOverview, { key: 'o', ...api })
 					: curTab.id === 'ops' ? h(OpsTab, { key: 'op', ...api })
 						: curTab.id === 'groups' ? h(TabGroups, { key: 'g', ...api })
-							: curTab.group === 'NapCat 连接' ? h(NapCatTab, Object.assign({}, api, { key: 'nc' }))
+							: curTab.group === 'OneBot 连接' ? h(OneBotTab, Object.assign({}, api, { key: 'nc' }))
 							: curTab.group === '入群欢迎' ? h(WelcomeTab, Object.assign({}, api, { key: 'wt' }))
 								: curTab.group === '主动接话' ? h(ReplyModeTab, Object.assign({}, api, { key: 'rm' }))
 									: curTab.group ? h(GroupTab, Object.assign({}, api, { key: 'gt', group: curTab.group }))
 										: curTab.id === 'plugins' ? h(TabPlugins, { key: 'pl', ...api })
+											: curTab.id === 'monitor' ? h(MessageMonitor, { key: 'monitor', ...api })
 											: h(GroupMemory, { key: 'm', ctx })
 
 			return h('div', { style: S.card }, [
 				h('div', { style: S.tabs, key: 'tabs' }, TABS.map((t) => h('button', {
 					key: t.id, style: tab === t.id ? S.tabOn : S.tab, onClick: () => setTab(t.id),
 				}, t.label))),
+				configError ? h('div', {
+					key: 'config-error',
+					style: Object.assign({}, S.msg, { color: '#c0392b', whiteSpace: 'pre-wrap' }),
+				}, `⚠️ 配置文件读取/解析失败：${configError}\n`
+					+ `路径：${configPath || '（未知）'}。当前显示的是最后一次成功加载的配置；保存会被拒绝。\n`
+					+ '修好文件后 5 秒内自动恢复（不要重启 dsh-web：坏配置下插件起不来）。') : null,
 				body,
 
 				h('div', { style: S.msg, key: 'msg' }, msg || (busy ? '处理中…' : '')),
@@ -1038,11 +1260,11 @@ window.__ModuleLoader__.load({
 
 		// ═══════════ 标签页⑤：群记忆（每群一篇 Markdown，可预览可编辑） ═══════════
 		// 数据来自 RPC 端点 memory 的 list / read / save / refresh。
-		// 自动积累由插件自带的定时器负责（配置在下面「工具配置」里：开关 / 间隔 / 每群条数…）；
-		// 这个页面用来「看」「人工干预」和「立刻积累一轮」—— 保存/积累都会先备份旧版到 .revisions/。
+		// 自动处理由插件自带定时器负责；每日时间/时区在主面板，预算与保留参数折叠。
+		// 这个页面用来「看」「人工干预」和「立即处理待办」—— 保存/处理都会先备份旧版到 .revisions/。
 		const SM = {
 			layout: { display: 'flex', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' },
-			list: { flex: '0 0 230px', maxHeight: 440, overflow: 'auto' },
+			list: { flex: '1 1 100%', minWidth: 0, maxHeight: 440, overflow: 'auto' },
 			item: (on) => ({
 				padding: '6px 9px', borderRadius: 8, cursor: 'pointer', fontSize: 13, marginBottom: 4,
 				border: '1px solid ' + (on ? '#d0d5dd' : 'transparent'),
@@ -1058,11 +1280,118 @@ window.__ModuleLoader__.load({
 			dim: { opacity: .55, fontSize: 12 },
 		}
 
+		function MemoryModelPicker({ call, busy, setBusy, scope }) {
+			const { useState, useEffect } = react
+			const chat = scope === 'chat'
+			const routeScope = chat ? { scope } : {}
+			const [catalog, setCatalog] = useState(null)
+			const [draft, setDraft] = useState({ provider: '', model: '' })
+			const [query, setQuery] = useState('')
+			const [loadError, setLoadError] = useState('')
+			const [note, setNote] = useState('')
+
+			const load = async () => {
+				setLoadError('')
+				try {
+					const r = await call('model-catalog', routeScope)
+					if (!r?.ok) throw new Error(r?.error || 'RPC 调用失败')
+					setCatalog(r)
+					setDraft(r.selection)
+				} catch (e) { setLoadError('读取模型目录失败：' + e.message) }
+			}
+			useEffect(() => { load() }, [call, scope])
+
+			const routeKey = ({ provider, model }) => provider || model ? JSON.stringify([provider, model]) : ''
+			const manual = catalog?.available === false
+			const pair = manual ? { provider: draft.provider.trim(), model: draft.model.trim() } : draft
+			const key = routeKey(pair)
+			const savedKey = catalog ? routeKey(catalog.selection) : ''
+			const edit = (selection) => { setDraft(selection); setNote('') }
+			const canSave = !!catalog && !busy && key !== savedKey && !!pair.provider === !!pair.model
+			const save = async () => {
+				if (!canSave) return
+				setBusy(true); setNote('')
+				try {
+					const r = await call('model-select', { ...routeScope, ...pair, ...(manual && key ? { manual: true } : {}) })
+					if (!r?.ok) throw new Error(r?.error || 'RPC 调用失败')
+					setCatalog({ ...catalog, selection: r.selection })
+					setDraft(r.selection)
+					setNote(r.pending ? '已保存 ✓ 实例待配置' : '已保存 ✓')
+				} catch (e) { setNote('保存模型失败：' + e.message) } finally { setBusy(false) }
+			}
+
+			const inputStyle = { ...S.input, width: 190, maxWidth: '100%' }
+			let fields
+			if (!catalog) {
+				fields = loadError ? h('div', { style: S.row, role: 'alert' }, loadError,
+					h('button', { type: 'button', style: S.btn, disabled: busy, onClick: load }, '重试'))
+					: h('div', { role: 'status' }, '正在读取模型目录…')
+			} else if (manual) {
+				fields = [
+					h('div', { key: 'fallback', style: SM.dim }, '宿主未提供模型目录，可手动成对填写 ID；同时留空则继承默认模型。'),
+					...Object.entries({ provider: '提供商 ID', model: '模型 ID' }).map(([field, label]) => h('input', {
+						key: field, style: inputStyle, 'aria-label': label, placeholder: label, disabled: busy,
+						value: draft[field], onChange: (e) => edit({ ...draft, [field]: e.target.value }),
+					})),
+					h('button', { key: 'inherit', type: 'button', style: S.btn, disabled: busy || !key,
+						onClick: () => edit({ provider: '', model: '' }) }, '改为继承默认模型'),
+				]
+			} else {
+				const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+				const label = ({ id, name }) => name && name !== id ? `${name}（${id}）` : id
+				const options = new Map([['', { provider: '', model: '' }]])
+				let selectedOutsideSearch = ''
+				const groups = catalog.groups.map((group) => {
+					const models = group.models.map((model) => {
+						const selection = { provider: group.id, model: model.id }
+						const value = routeKey(selection)
+						options.set(value, selection)
+						const text = `${group.id} ${group.name || ''} ${model.id} ${model.name || ''}`.toLowerCase()
+						if (!terms.every((term) => text.includes(term))) {
+							if (value === key) selectedOutsideSearch = `${label(group)} / ${label(model)}`
+							return null
+						}
+						return h('option', { key: value, value }, label(model))
+					}).filter(Boolean)
+					return models.length ? h('optgroup', { key: group.id, label: label(group) }, models) : null
+				}).filter(Boolean)
+				const unavailable = savedKey && !options.has(savedKey)
+				if (unavailable) options.set(savedKey, catalog.selection)
+				fields = [
+					h('input', { key: 'search', type: 'search', style: inputStyle, 'aria-label': chat ? '搜索 QQ 回话模型' : '搜索记忆模型',
+						placeholder: '搜索提供商或模型', value: query, disabled: busy, onChange: (e) => setQuery(e.target.value) }),
+					h('select', { key: 'select', style: inputStyle, 'aria-label': chat ? 'QQ 新会话模型' : '记忆整理模型', value: key, disabled: busy,
+						onChange: (e) => { const selection = options.get(e.target.value); if (selection) edit(selection) } }, [
+						h('option', { key: 'inherit', value: '' }, chat ? '继承 DSH 默认模型' : '继承后台任务默认模型'),
+						unavailable ? h('option', { key: savedKey, value: savedKey },
+							`当前配置不可用：${catalog.selection.provider || '（未填写）'} / ${catalog.selection.model || '（未填写）'}`) : null,
+						selectedOutsideSearch ? h('option', { key, value: key }, selectedOutsideSearch) : null,
+						...groups,
+					]),
+					!groups.length ? h('span', { key: 'empty', style: SM.dim }, terms.length ? '无匹配模型' : '目录没有可选模型') : null,
+				]
+			}
+
+			const fallback = chat && catalog?.fallback
+			return h('div', null, [
+				h('div', { key: 'title', style: S.pgroup }, chat ? 'QQ 新会话模型' : '记忆整理专用模型（后台任务）'),
+				h('div', { key: 'fields', style: S.row }, fields, catalog ? h('button', {
+					key: 'save', type: 'button', style: S.btn, disabled: !canSave, onClick: save,
+				}, chat ? '保存 QQ 新会话模型' : '保存记忆模型') : null),
+				h('div', { key: 'hint', style: SM.dim }, chat
+					? '仅影响新建的 QQ 群聊和私聊会话，已有会话、网页会话和记忆整理模型不变。'
+					: '仅影响记忆整理，不改变 QQ 聊天模型。模型不可用或调用失败会报错，不会静默换用其他模型。'),
+				fallback ? h('div', { key: 'chat-fallback', style: S.row, role: 'status' },
+					`⚠ 最近一次模型回退（${new Date(fallback.at).toLocaleString('zh-CN')}）：配置的 ${fallback.provider} / ${fallback.model} 不可用，新会话改用 DSH 默认模型。`) : null,
+				note ? h('div', { key: 'note', style: S.msg, role: 'status' }, note) : null,
+			])
+		}
+
 		function GroupMemory(props) {
 			const { ctx } = props
 			const { useState, useEffect, useCallback } = react
 			const [data, setData] = useState(null)
-			const [cur, setCur] = useState(null)     // { group_id, name, content, bytes, dirty }
+			const [cur, setCur] = useState(null)     // { chat, kind, id, name, content, bytes, dirty }
 			const [cfgOpen, setCfgOpen] = useState(false)   // 「工具配置」展开
 			const [cfg, setCfg] = useState(null)            // 配置表（按需拉）
 			const [msg, setMsg] = useState('')
@@ -1085,23 +1414,26 @@ window.__ModuleLoader__.load({
 					if (d && d.ok === false) throw new Error(d.error)
 					setData(d)
 					const gs = d.groups || []
-					const pick = wantId || (cur && cur.group_id) || (gs[0] && gs[0].group_id)
+					const pick = wantId || (cur && cur.chat) || (gs[0] && gs[0].chat)
 					if (pick) await open(pick, gs)
 					return true
 				} catch (e) { setMsg(`读取列表失败：${e.message}`); return false }
 			}, [call, cur])
 
-			const open = async (gid, gs) => {
+			// chat = group:<群号> / private:<QQ号>（后端 read/save/delete 都认它）
+			const open = async (chat, gs) => {
 				setBusy(true); setMsg('')
 				try {
-					const r = await call('read', { group_id: gid })
+					const r = await call('read', { chat })
 					if (r && r.ok === false) throw new Error(r.error)
-					const g = (gs || (data && data.groups) || []).find((x) => x.group_id === gid) || {}
+					const g = (gs || (data && data.groups) || []).find((x) => x.chat === chat) || {}
 					setCur({
-						group_id: gid, name: g.name || '', content: r.content || '', bytes: r.bytes || 0,
+						chat, kind: g.kind || (String(chat).startsWith('private:') ? 'private' : 'group'),
+						id: g.id || String(chat).split(':')[1] || '',
+						name: g.name || '', content: r.content || '', bytes: r.bytes || 0,
 						mtimeMs: r.mtimeMs || 0, dirty: false,
 					})
-				} catch (e) { setMsg(`读 ${gid} 失败：${e.message}`) } finally { setBusy(false) }
+				} catch (e) { setMsg(`读 ${chat} 失败：${e.message}`) } finally { setBusy(false) }
 			}
 
 			// 积累在后台跑：每 3s 拉一次 list（只更新列表/状态，不碰编辑器，避免覆盖未保存内容）
@@ -1138,6 +1470,8 @@ window.__ModuleLoader__.load({
 						setMsg(`${label} ✓`)
 						const rr = await call('config')
 						setCfg(rr.controls || [])
+						const d = await call('list')
+						if (d && d.ok !== false) setData(d)
 					} catch (e) { setMsg(`${label} ✗ ${e.message}`) } finally { setBusy(false) }
 				},
 				call(op, payload) {
@@ -1147,7 +1481,10 @@ window.__ModuleLoader__.load({
 				},
 			}
 
-			useEffect(() => { load() }, [])   // 只在挂载时拉一次
+			useEffect(() => {
+				load()
+				call('config').then((r) => setCfg(r.controls || [])).catch((e) => setMsg('读配置失败：' + e.message))
+			}, [])   // 只在挂载时拉一次；每日调度控件直接显示
 			// 挂着页时如果积累在跑，自动跟随状态（跑完显示 lastResult / 失败原因）
 			useEffect(() => {
 				if (data && data.accumulate && data.accumulate.running) pollStatus()
@@ -1159,7 +1496,7 @@ window.__ModuleLoader__.load({
 				try {
 					// ifMtime：页面打开后积累器可能已经写过；服务端 mtime 不一致会拒绝，避免旧内容整篇覆盖新要点。
 					const r = await call('save', {
-						group_id: cur.group_id, content: cur.content,
+						chat: cur.chat, content: cur.content,
 						...(cur.mtimeMs ? { ifMtime: cur.mtimeMs } : {}),
 					})
 					if (r && r.ok === false) throw new Error(r.error)
@@ -1173,6 +1510,51 @@ window.__ModuleLoader__.load({
 				} catch (e) { setMsg(`保存 ✗ ${e.message}`) } finally { setBusy(false) }
 			}
 
+			// 切换某群的「记忆开关」：写 config 的 group-memory.mutedChats（插件读侧/积累侧都按它拦截）
+			const toggleMute = async (g) => {
+				if (!data) return
+				const muted = !g.muted // 只传「这个会话要开还是关」，整串名单由后端在事务里重读+增删
+				setBusy(true); setMsg('')
+				try {
+					const r = await call('mute', { chat: g.chat, muted })
+					if (r && r.ok === false) throw new Error(r.error)
+					setMsg(r && r.message ? r.message : `${g.name || g.chat}：记忆已${muted ? '关闭' : '打开'} ✓`)
+					const d = await call('list')
+					if (d && d.ok !== false) setData(d)
+				} catch (e) { setMsg(`切换记忆开关 ✗ ${e.message}`) } finally { setBusy(false) }
+			}
+
+			// 删除某群记忆：软删除（移到 <记忆目录>/.trash/<群号>-时间戳/，可恢复）
+			// 用途：退群后残留的记忆文件从这里清掉；不会退群、不改群配置。
+			const askDeleteMemory = (g) => setConfirmBox({
+				title: '⚠️ 删除这个群的记忆？',
+				lines: [
+					`${g.kind === 'private' ? '私聊' : '群'}：${g.name || ''}（${g.chat}）`,
+					'会把这篇记忆和它的历史版本一起移到记忆目录下的 .trash/<群号>-时间戳/（软删除，可手动恢复）。',
+					'不会退群、不改群配置；删完这个群就不在列表里了。',
+				],
+				okLabel: '移到回收站',
+				onOk: async () => {
+					setBusy(true); setMsg('')
+					try {
+						const r = await call('delete', { chat: g.chat, confirm: true })
+						if (r && r.ok === false) throw new Error(r.error)
+						setMsg(r && r.message ? r.message : '已移入回收站 ✓')
+						const wasCur = !!(cur && cur.chat === g.chat)
+						if (wasCur) setCur(null)
+						const d = await call('list')
+						if (d && d.ok !== false) {
+							setData(d)
+							const rest = (d.groups || []).filter((x) => x.chat !== g.chat)
+							if (wasCur) {
+								if (rest[0]) await open(rest[0].chat, d.groups)
+								else setCur(null)
+							}
+						}
+					} catch (e) { setMsg(`删除 ✗ ${e.message}`) } finally { setBusy(false) }
+				},
+			})
+
 			if (!data) {
 				return h('div', { style: S.card }, [
 					h('div', { style: S.title, key: 't' }, '群记忆'),
@@ -1182,9 +1564,19 @@ window.__ModuleLoader__.load({
 
 			const groups = data.groups || []
 			const kb = (n) => n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB'
+			const acc = data.accumulate || {}
+			const modelKeys = ['accumulateModelProvider', 'accumulateModel']
+			const basicKeys = ['enabled', 'accumulateEnabled', 'accumulateDailyTime', 'accumulateTimezone']
+			const keyOf = (c) => c.key.replace(/^group-memory\./, '')
+			const stamp = (n) => {
+				if (!n) return '—'
+				try { return new Date(n).toLocaleString('zh-CN', { timeZone: acc.timezone || 'Asia/Shanghai' }) }
+				catch { return new Date(n).toISOString() } // 无效时区不应挡住配置纠错与错误状态
+			}
+			const result = acc.lastResult
 
 			return h('div', { style: S.card }, [
-				h('div', { style: S.title, key: 't' }, '群记忆 · 每群一篇'),
+				h('div', { style: S.title, key: 't' }, '群记忆 · 每群 / 每私聊一篇'),
 
 				h('div', { style: S.row, key: 'top' }, [
 					h('button', {
@@ -1193,14 +1585,14 @@ window.__ModuleLoader__.load({
 						onClick: async () => { if (await load()) setMsg('已刷新 ✓') },
 					}, '刷新'),
 					h('button', {
-						key: 'acc', style: S.btn, disabled: busy,
-						title: '立刻跑一轮积累：读各群最近聊天 → 交给模型更新这几篇文件',
+						key: 'acc', style: S.btn, disabled: busy || !!acc.running,
+						title: '处理待办互动；关闭自动处理后仍可手动执行，不向 QQ 发消息',
 						onClick: () => setConfirmBox({
-							title: '⚠️ 立刻积累一轮？',
+							title: '⚠️ 立即处理记忆？',
 							lines: [
-								'会调用大模型：默认把本轮所有「有新消息的群」合在一次调用里（群太多或聊天太长才自动拆批）。',
-								'跑在独立的临时后台会话里，后台执行、不占页面，也不会碰群里的对话。',
-								'只处理上次消化之后有新消息的群；消息太少会跳过。跑完点「刷新」看结果；节奏和开关在下面「工具配置」里改。',
+								'会调用大模型，在独立后台会话执行，不向 QQ 发消息。',
+								'仅整理本机器人实际参与的待办互动，逐会话更新人物、关系、群规与近期事件；闲聊旁观记录不当成互动。',
+								'预算不足的部分保留待办，不采样丢弃；已关闭记忆的会话会跳过。关闭自动处理不影响本次手动执行。',
 							],
 							okLabel: '开始积累',
 							onOk: async () => {
@@ -1213,79 +1605,124 @@ window.__ModuleLoader__.load({
 								} catch (e) { setMsg(`积累 ✗ ${e.message}`) } finally { setBusy(false) }
 							},
 						}),
-					}, '⚡ 立刻积累一轮'),
+					}, '⚡ 立即处理'),
 					h('span', { key: 'd', style: SM.dim }, '目录 ' + (data.dir || '')),
 					h('span', {
 						key: 'sch', style: SM.dim,
 						title: data.accumulate
-							? `来源：${data.accumulate.source === 'builtin' ? '插件内置调度器' : data.accumulate.source === 'ops' ? '本机运维能力' : '未启用'}`
+							? `来源：${data.accumulate.source === 'builtin' ? '插件内置调度器' : '未启用'}`
 							: '',
-					}, '自动积累：' + (String(data.schedule || '') || '—')
-						+ (data.accumulate && data.accumulate.running ? '（正在积累…）' : '')),
-					data.estimate ? h('span', { key: 'est', style: SM.dim },
-						`一轮约 ${data.estimate.approxInputTokens} token（${data.estimate.groups} 群 × ${data.estimate.msgPerGroup} 条，按当前设置估）`) : null,
+					}, '自动处理：' + (String(data.schedule || '') || '—')
+						+ (data.accumulate && data.accumulate.running ? '（正在处理…）' : '')),
 				]),
 
 				h('div', { style: SM.dim, key: 'hint' },
-					'每个群一篇 Markdown：记「唤醒与对话风格」和「群里的人」。' +
-					'群聊时内核只给模型一行「有这份记忆」的指针，它需要时再自己调 read_memory 读（整篇不往对话正文里贴）；' +
-					'内容由插件自带的积累器定时更新' +
-					'（节奏见上面那行「自动积累」），' +
-					'这里可以手改（保存会先把旧版备份到 .revisions/）。'),
+					'每群 / 每私聊一篇 Markdown。每天只整理本机器人实际参与的互动，不总结旁观闲聊；' +
+					'启动前的旧聊天不自动回灌。长期事实与近期事件分开维护，近期事件到期清理。' +
+					'模型通过 read_memory 读取本会话；这里仍可手改，保存前备份旧版到 .revisions/。'),
+
+				h('div', { key: 'schedule' }, (cfg || []).filter((c) => basicKeys.includes(keyOf(c))).map((c) => ctrlRow(c, cfgApi))),
+				h(MemoryModelPicker, { key: 'model', call, busy, setBusy }),
+				h('div', { key: 'status', style: { fontSize: 12, lineHeight: 1.8 }, 'aria-live': 'polite' }, [
+					h('div', { key: 'next' }, `自动处理：${acc.enabled ? '开启' : '关闭（可手动处理）'}　下次：${stamp(acc.nextDueAt)}（${acc.timezone || 'Asia/Shanghai'}）`),
+					acc.pendingCount !== undefined ? h('div', { key: 'pending' }, `上轮待办：${acc.pendingCount} 个会话（不含尚未扫描的新互动）`) : null,
+					h('div', { key: 'last' }, `上次：${stamp(acc.lastRunAt)}　` + (result ? (result.message || `更新 ${(result.updated || []).length} / 跳过 ${(result.skipped || []).length} / 失败 ${(result.failed || []).length} / 模型调用 ${result.calls || 0}`) : '尚无结果')),
+					acc.lastError ? h('div', { key: 'err', role: 'alert' }, '最近错误：' + acc.lastError) : null,
+					result && Array.isArray(result.updated) && result.updated.length ? h('div', { key: 'updated' }, '最近更新会话：' + result.updated.join('、')) : null,
+					result && Array.isArray(result.failed) && result.failed.length ? h('details', { key: 'failures' }, [
+						h('summary', { key: 'title' }, '处理失败详情'),
+						...result.failed.map((f, i) => h('div', { key: i }, `${f.gid}：${f.detail || '失败，将重试'}`)),
+					]) : null,
+					Array.isArray(acc.pending) && acc.pending.length ? h('details', { key: 'pendingList' }, [
+						h('summary', { key: 'title' }, '待办原因'),
+						...acc.pending.map((p, i) => h('div', { key: i }, `${p.chat || p.gid}：${p.reason || '待处理'}（${p.rows || 0} 条 / ${p.chars || 0} 字符）`)),
+					]) : null,
+				]),
 
 				// ⚙ 工具配置（折叠）：改的是 config.json 的 pluginConfig['group-memory'] 段
 				h('div', { key: 'cfg' }, [
 					h('button', { style: S.btn, disabled: busy, onClick: toggleCfg },
-						(cfgOpen ? '▾ 收起工具配置' : '▸ 工具配置') + (cfg ? `（${cfg.length} 项）` : '')),
+						(cfgOpen ? '▾ 收起高级配置' : '▸ 高级配置（预算 / 保留 / 历史版本）')),
 					cfgOpen && cfg ? h('div', { key: 'body', style: { marginTop: 6 } }, (() => {
+						const advanced = cfg.filter((c) => !basicKeys.includes(keyOf(c)) && !modelKeys.includes(keyOf(c)))
 						const gs = []
-						for (const c of cfg) if (!gs.includes(c.group)) gs.push(c.group)
+						for (const c of advanced) if (!gs.includes(c.group)) gs.push(c.group)
 						return gs.map((gname) => h('div', { key: 'g' + gname }, [
 							h('div', { style: S.pgroup, key: 't' }, gname),
-							cfg.filter((c) => c.group === gname).map((c) => ctrlRow(c, cfgApi)),
+							advanced.filter((c) => c.group === gname).map((c) => ctrlRow(c, cfgApi)),
 						]))
 					})()) : null,
 					cfgOpen ? h('div', { style: SM.dim, key: 'doc' },
 						'💡 换算口径：1 汉字 ≈ 3.2 字节，1 token ≈ 1.4 汉字（即 1000 字节 ≈ 310 字 ≈ 220 token）。　' +
 						'鼠标停在任意一行（或那个 ⓘ）上会显示用途和影响。　' +
 						'改完立刻落盘（写入前备份 config.json）并热重载：读取侧马上生效，积累器下一轮按新值跑。　' +
-						'积累方式「增量要点」只追加新条目（按 QQ / 文本去重），每节超上限从最早的开始丢；想要模型整篇重写就切「重写全文」。') : null,
+						'超出预算保留待办，不采样丢弃；会话超限需上调预算后重试，不会自动截短。近期事件保留天数与历史版本数量在此设置。') : null,
 				]),
 
 				h('div', { style: SM.layout, key: 'body' }, [
-					// 左：群清单
+					// 左：会话清单（群 + 私聊混排）
 					h('div', { style: SM.list, key: 'l' }, groups.map((g) => h('div', {
-						key: g.group_id, style: SM.item(!!cur && cur.group_id === g.group_id),
+						key: g.chat, style: SM.item(!!cur && cur.chat === g.chat),
 						title: '点一下展开预览，再点一下收起',
 						onClick: () => {
 							// 按压式开关：点已选中的那个 = 收起预览
-							const same = !!(cur && cur.group_id === g.group_id)
+							const same = !!(cur && cur.chat === g.chat)
 							if (cur && cur.dirty && !window.confirm(same ? '当前这篇有未保存的改动，确定要收起吗？' : '当前这篇有未保存的改动，确定要切换吗？')) return
 							if (same) { setCur(null); return }
-							open(g.group_id)
+							open(g.chat)
 						},
 					}, [
-						h('div', { key: 'n', style: { fontWeight: 600 } }, g.name || ('群 ' + g.group_id)),
-						h('div', { key: 's', style: SM.dim },
-							g.group_id + '　' + (g.exists ? kb(g.bytes) + ' / ' + g.bullets + ' 条' : '（还没文件）') +
-							(g.managed ? '' : '　未托管')),
+						h('div', { key: 'row', style: { display: 'flex', alignItems: 'flex-start', gap: 6 } }, [
+							h('div', { key: 'txt', style: { flex: '1 1 auto', minWidth: 0 } }, [
+								h('div', { key: 'n', style: { fontWeight: 600 } },
+									(g.kind === 'private' ? '私聊 · ' : '') + (g.name || (g.kind === 'private' ? ('QQ ' + g.id) : ('群 ' + g.id)))),
+								h('div', { key: 's', style: SM.dim },
+									g.id + '　' + (g.exists ? kb(g.bytes) + ' / ' + g.bullets + ' 条' : '（还没文件）') +
+									(g.kind === 'private' ? '' : (g.managed ? '' : '　未托管')) +
+									(g.muted ? '　🔕 记忆已关' : '')),
+							]),
+							h('button', {
+								key: 'mute',
+								style: Object.assign({}, SM.mini, {
+									flex: '0 0 auto', padding: '0 5px', lineHeight: '16px',
+									opacity: g.muted ? 1 : .5,
+								}),
+								disabled: busy,
+								title: g.muted
+									? '该会话记忆已关闭（不读也不积累）→ 点一下打开'
+									: '该会话记忆开着 → 点一下关闭（不读也不积累，已有内容保留）',
+								onClick: (e) => { e.stopPropagation(); toggleMute(g) },
+							}, g.muted ? '🔕' : '🔔'),
+							h('button', {
+								key: 'del',
+								style: Object.assign({}, SM.mini, { flex: '0 0 auto', padding: '0 6px', lineHeight: '16px' }),
+								disabled: busy,
+								title: '删除该会话记忆（移入 .trash 回收站，可恢复）',
+								onClick: (e) => { e.stopPropagation(); askDeleteMemory(g) },
+							}, '🗑'),
+						]),
 					]))),
 
 					// 右：编辑器
 					h('div', { style: { flex: '1 1 420px', minWidth: 320 }, key: 'r' }, cur ? [
 						h('div', { style: S.row, key: 'hd' }, [
 							h('span', { key: 't', style: { fontWeight: 600 } },
-								(cur.name || ('群 ' + cur.group_id)) + '（' + cur.group_id + '）'),
-							h('button', { key: 'sv', style: S.btn, disabled: busy || !cur.dirty, onClick: save, title: '保存到该群的记忆文件（会写盘）' },
+								(cur.kind === 'private' ? '私聊 · ' : '')
+								+ (cur.name || (cur.kind === 'private' ? ('QQ ' + cur.id) : ('群 ' + cur.id)))
+								+ '（' + cur.id + '）'),
+							((data.groups || []).find((x) => x.chat === cur.chat) || {}).muted
+								? h('span', { key: 'muted', style: SM.dim, title: '该会话记忆已关闭：不再读取/积累，但这里仍可编辑保存' }, '🔕 记忆已关')
+								: null,
+							h('button', { key: 'sv', style: S.btn, disabled: busy || !cur.dirty, onClick: save, title: '保存到该会话的记忆文件（会写盘）' },
 								cur.dirty ? '保存' : '已保存'),
-							h('button', { key: 'rl', style: SM.mini, disabled: busy, onClick: () => open(cur.group_id), title: '丢弃未保存的改动，重新读盘' }, '放弃改动'),
+							h('button', { key: 'rl', style: SM.mini, disabled: busy, onClick: () => open(cur.chat), title: '丢弃未保存的改动，重新读盘' }, '放弃改动'),
 							h('span', { key: 'b', style: SM.dim }, cur.content.length + ' 字符'),
 						]),
 						h('textarea', {
 							key: 'ta', style: SM.area, value: cur.content, disabled: busy, spellCheck: false,
 							onChange: (e) => setCur(Object.assign({}, cur, { content: e.target.value, dirty: true })),
 						}),
-					] : h('div', { style: S.msg, key: 'none' }, '（左边点一个群）')),
+					] : h('div', { style: S.msg, key: 'none' }, '（左边点一个会话）')),
 				]),
 
 				h('div', { style: S.msg, key: 'msg' }, msg || (busy ? '处理中…' : '')),
