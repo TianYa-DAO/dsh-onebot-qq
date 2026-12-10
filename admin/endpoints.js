@@ -494,14 +494,32 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
   }
 
   // ── schema ─────────────────────────────────────────────────
+  /**
+   * 读磁盘配置；坏了（JSON 损坏 / 读不了）就退回内核内存里最后一份成功配置，并带上 `configError`。
+   * 只给 schema / status 用：配置坏掉时控制台必须还能渲染（否则连「一键诊断」都点不到）。
+   * ⚠️ 其它端点照旧直接 `store.read()` 报错 —— 写盘一律拒绝，绝不覆盖坏文件。
+   */
+  let lastConfigError = ''
+  function readRawSafe() {
+    try {
+      const raw = store.read()
+      if (lastConfigError) { lastConfigError = ''; warn('配置文件已恢复可读，schema/status 回到磁盘值') }
+      return { raw, configError: '' }
+    } catch (e) {
+      const message = String(e?.message || e)
+      if (message !== lastConfigError) { lastConfigError = message; warn(`配置文件读取失败，控制台改用内存兜底：${message}`) }
+      return { raw: safe(() => kernel?.raw, {}) || {}, configError: message }
+    }
+  }
+
   function schema() {
-    const raw = store.read()
-    return { ok: true, ...collectSchema(kernel, raw) }
+    const { raw, configError } = readRawSafe()
+    return { ok: true, configError, ...collectSchema(kernel, raw) }
   }
 
   // ── status ─────────────────────────────────────────────────
   async function status() {
-    const raw = store.read()
+    const { raw, configError } = readRawSafe()
     const rt = runtimeOf()
     const napcatHealth = safe(() => kernel?.napcat?.health?.(), {}) || {}
     const dshHealth = safe(() => kernel?.dsh?.health?.(), {}) || {}
@@ -572,11 +590,16 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
       version: toStr(kernel?.version) || PKG_VERSION,
       dataDir: paths.dataDir,
       configPath: toStr(store.configPath || configPath || kernel?.configPath),
-      configReady: configReadyOf(raw),
+      // 配置坏着的时候不能报「已就绪」：显示的是内存兜底值，保存会被拒绝。
+      configReady: configError ? false : configReadyOf(raw),
       platform: toStr(safe(() => process.platform, '')),
       node: toStr(safe(() => process.version, '')),
     }
-    const onboarding = onboardingOf(raw, persona, napcatHealth, imagegen)
+    const onboarding = (configError
+      ? onboardingOf(raw, persona, napcatHealth, imagegen).map((item) => (item.id === 'config'
+        ? { ...item, ok: false, hint: `配置文件读取/解析失败：${configError}` }
+        : item))
+      : onboardingOf(raw, persona, napcatHealth, imagegen))
 
     const modules = collectModules(kernel, raw)
     const longForward = (() => {
@@ -595,6 +618,7 @@ export function createAdminEndpoints({ kernel = {}, configPath = '', dataDir = '
 
     return {
       ok: true,
+      configError,
       health: {
         dshLinked: Boolean(dshHealth.linked ?? true),
         dshMode: toStr(dshHealth.mode) || 'in-process',
