@@ -32,6 +32,7 @@ import {
 
 import { NapCatAdapter } from './kernel/napcat-adapter.js'
 import { ChatState, Pipeline, createDeliver, turnStore } from './kernel/state-pipeline.js'
+import { createTurnSendDedupe } from './kernel/send-dedupe.js'
 import { createPacing } from './kernel/pacing.js'
 import { createDshDriver } from './kernel/dsh-driver.js'
 import { createCircuitBreaker } from './kernel/circuit-breaker.js'
@@ -701,6 +702,9 @@ export async function apply(ctx, bundleConfig = {}) {
   const resolveToolTurn = (exec, target) => resolveCurrentTurn(target, exec?.agent?.session?.id)
 
   // ── 内核自带的 2 个核心工具：send_message 与 recall ───────────
+  // 同轮工具发送去重：状态按 turnCtx 隔离（WeakMap），不跨轮/跨会话。
+  const sendDedupe = createTurnSendDedupe()
+
   kernel.toolDefs.set('send_message', {
     pluginId: 'kernel',
     description:
@@ -719,13 +723,19 @@ export async function apply(ctx, bundleConfig = {}) {
     },
     async execute(args = {}) {
       const turnCtx = resolveCurrentTurn(args.target)
-      const r = await deliver(args.target, args.text, {
+      // 同一轮里模型重复发同样的话 → 第二次直接返回上一条的 messageId，不再发。
+      const r = await sendDedupe.send(turnCtx, args.target, args.text, () => deliver(args.target, args.text, {
         replyTo: args.reply_to,
         turnCtx,
         // 只有模型显式调 send_message 的回复才由内核自动挂引用（锚已绑定当前 DSH 回合）
         autoQuote: true,
-      })
-      const out = { ok: true, target: r.target, message_id: r.messageId, mode: r.mode, redacted: r.hits }
+      }))
+      const out = r.duplicate
+        ? {
+          ok: true, duplicate: true, target: r.target, message_id: r.messageId,
+          note: '这些内容本轮已经发送成功，本次没有再发；不要换措辞或拆句重发。',
+        }
+        : { ok: true, target: r.target, message_id: r.messageId, mode: r.mode, redacted: r.hits }
       // 表情包：正文发完后顺手带一张（插件通过 bot.shared.stickerSend 注册；没装/没开就如实说）
       const wantSticker = String(args.sticker ?? '').trim()
       if (wantSticker) {
@@ -779,9 +789,12 @@ export async function apply(ctx, bundleConfig = {}) {
     parameters: {
       message_id: { type: 'integer', required: true, description: '要撤回的消息 ID' },
     },
-    async execute(args = {}) {
+    async execute(args = {}, exec = null) {
+      const turnCtx = resolveToolTurn(exec)
       const r = await napcat.recall(args.message_id)
       if (!r?.ok) throw new Error(r?.msg || '撤回失败')
+      // 撤回成功后清掉去重记录：同一轮里可以更正重发。
+      sendDedupe.forget(turnCtx, args.message_id)
       return { ok: true, message_id: Number(args.message_id) }
     },
   })
