@@ -27,7 +27,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { detectImageMediaType, imagePixelSize, pickImageSizeByRatio } from '../../kernel/format.js'
+import { detectImageMediaType, extractText, imagePixelSize, pickImageSizeByRatio, sanitizeSensitive } from '../../kernel/format.js'
 import { isInsidePath, resolveTmpDir } from '../../platform/paths.js'
 import { cqImage } from '../../platform/cq-file.js'
 import { atomicWriteFileSync } from '../../platform/atomic.js'
@@ -36,6 +36,21 @@ import { atomicWriteFileSync } from '../../platform/atomic.js'
 const FALLBACK_ACK = '在画了，稍等'
 const FALLBACK_BUSY = '画不过来，等会儿再叫'
 const FALLBACK_FAIL = '画失败了…等会儿再试'
+
+/**
+ * 命令失败回执：错误细节先滤掉敏感字段再截断，只回给当前请求者。
+ * 工具路径不走这里（工具的错误是交给模型看的），只有 /draw 这种免模型命令用。
+ */
+function failReplyText(line, reason, secrets = []) {
+  let safe = String(reason || '').replace(/[\r\n]+/g, ' ').trim()
+  for (const secret of secrets) {
+    const value = String(secret || '')
+    if (value) safe = safe.replaceAll(value, '[已隐去]')
+  }
+  safe = sanitizeSensitive(safe).text
+  const detail = [...safe].slice(0, 100).join('')
+  return detail ? `${line}（报错：${detail}）` : line
+}
 
 const IMG_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }
 
@@ -330,6 +345,10 @@ export default {
       hint: '保存后只回显占位符；环境变量 QQ_IMAGEGEN_API_KEY 优先于这个输入框。',
     },
     enabled: { type: 'bool', default: true, group: '生图', label: '生图', hint: '开：群里叫它画图时调用生图模型出图并发出来；关：完全不出图。' },
+    drawCommandEnabled: {
+      type: 'bool', default: true, group: '生图', label: '/draw 命令',
+      hint: '开：允许通过 /draw 直接生成或改图（群聊需 @ 机器人）；关：只禁用 /draw 斜杠命令，不影响聊天中由模型调用生图工具。',
+    },
     cooldownMs: { type: 'int', unit: '秒', scale: 1000, default: 60, group: '生图', label: '全局冷却', hint: '两次生图之间至少隔多久（所有群共用），防止连刷烧额度。' },
     ackCooldownMs: { type: 'int', unit: '秒', scale: 1000, default: 30, group: '生图', label: '「在画了」冷却', hint: '同一会话几秒内只说一次「在画了」，避免每张图都刷这句。' },
     timeoutMs: { type: 'int', unit: '秒', scale: 1000, default: 240, group: '生图', label: '生图超时', hint: '单次生图最多等多久；超时就放弃并回一句失败说明。' },
@@ -385,10 +404,10 @@ export default {
      * ⚠️ 只在 execute() 真调生图时调用：**不看用户文本** ——
      *    否则群里聊到「改图/生图」就被误应一声（线上事故，见文件头④）。
      */
-    async function maybeAck(target) {
+    async function maybeAck(target, { force = false } = {}) {
       if (!/^(group|private):\d{1,12}$/.test(String(target || ''))) return
       const last = ackAt.get(target) || 0
-      if (Date.now() - last < ackCdMs()) return
+      if (!force && Date.now() - last < ackCdMs()) return
       ackAt.set(target, Date.now())
       const line = pick('imagegenAck', 'imageAck') || FALLBACK_ACK
       try {
@@ -514,6 +533,127 @@ export default {
       },
     })
 
+    /**
+     * 全局冷却/生成中被挡时的统一结果。null = 可以生成。
+     * 工具路径把结果交回模型自己回话；命令路径（/draw）由命令直接回一句。
+     */
+    function cooldownBlock(genTarget, { fromCommand = false } = {}) {
+      if (!inCooldown()) return null
+      const left = Math.max(0, cdMs() - (Date.now() - lastGenAt))
+      log.info(`[生图] 冷却中(还剩 ${Math.ceil(left / 1000)}s): 本次不生成不入队${fromCommand ? ', 命令直接回话' : ', 交模型自己回'} (${genTarget || '无 target'})`)
+      return {
+        ok: true,
+        blocked: true,
+        replied: false,
+        cooldownMs: cdMs(),
+        retryAfterMs: left,
+        suggestedText: pick('imagegenBusy', 'imageBusy') || FALLBACK_BUSY,
+        note: `画图冷却中（还剩约 ${Math.ceil(left / 1000)} 秒）：本次**没生成、没入队**，本插件**没有**替你回话。`
+          + '请**自己**用 mcp__qq__send_message 回一句（口吻参考 suggestedText，一两句、别解释机制），然后结束本轮；'
+          + '**不要**再调 generate_image，也不要重试。',
+      }
+    }
+
+    /**
+     * 生图执行器：generate_image 工具与 /draw 命令**共用这一份**（别复制第二份）。
+     * `fromCommand=true` 时没有活跃聊天轮：冷却/失败由本插件直接回执，不把错误抛回命令分发器。
+     */
+    async function executeImage(args = {}, { fromCommand = false } = {}) {
+      if (!cfg.enabled) throw new Error('生图功能未启用 (imagegen.enabled=false)')
+      const prompt = String(args.prompt ?? '').trim()
+      if (!prompt) throw new Error('prompt 不能为空')
+      const genTarget = String(args.target || '')
+      const canReply = /^(group|private):\d{1,12}$/.test(genTarget)
+
+      // image 可字符串（含逗号分隔多张）或数组；逐个过白名单（发往第三方中转，不能任意本地文件外流）
+      const asRefList = (v) => {
+        if (Array.isArray(v)) return v
+        const raw = String(v ?? '').trim()
+        if (!raw) return []
+        // Windows 路径本身可能含逗号：整串能落到真实文件时按单张处理，别拆坏
+        try { if (fs.existsSync(raw)) return [raw] } catch { /* ignore */ }
+        return raw.split(/[\r\n,]+/)
+      }
+      const rawImgs = asRefList(args.image)
+      const refs = rawImgs
+        .map((x) => String(x || '').trim()).filter(Boolean)
+        .map((p) => resolveAllowedImage(p, { ...cfg, refDir: refDirNow(), avatarDir: avatarDirNow() }, bot))
+
+      const creds = credsNow()
+      if (!creds.apiKey || !creds.baseUrl) {
+        throw new Error('未配置生图凭据：请设置环境变量 QQ_IMAGEGEN_BASE_URL / QQ_IMAGEGEN_API_KEY，或在实例配置 credentials.gptImage 里填')
+      }
+      const size = chooseSize(args.size, refs)
+
+      // ① 全局冷却：被挡的**不生成、不排队**
+      const blocked = cooldownBlock(genTarget, { fromCommand })
+      if (blocked) {
+        // 命令没有模型可代答：直接回一句，别让用户干等
+        if (fromCommand && canReply) {
+          await bot.deliver(genTarget, blocked.suggestedText)
+            .catch((err) => log.warn(`生图冷却回执发送失败 (${genTarget}): ${err.message}`))
+          blocked.replied = true
+        }
+        return blocked
+      }
+      // ② 冷却从**触发那一刻**起算、含失败 —— 防上游抖动时反复打、反复花钱
+      lastGenAt = Date.now()
+      // 命令发生在聊天轮之外：不记账到任何活跃轮
+      const turn = fromCommand ? null : bot.currentTurn?.()
+      if (turn) turn.imagegenUsed += 1
+      if (canReply) await maybeAck(genTarget, { force: fromCommand })
+
+      const t0 = Date.now()
+      let file
+      try {
+        file = await gptGenerate({ prompt, refs, size, timeoutMs: timeoutMs(), creds, tmp: bot.core?.tmp })
+      } catch (e) {
+        log.error(`[生图] ${refs.length ? '图生图' : '生图'}失败 (${Date.now() - t0}ms, prompt=${prompt.slice(0, 60)}): ${e.message}`)
+        // ③ **失败就到此为止**：本插件自己如实说一句（零 token），并在错误里写明"已代答、别补话、别重试"。
+        //    ⚠️ 这里**没有、也不要加**任何重试逻辑 —— 重试是模型自发行为，靠错误文案三处一起掐。
+        const failLine = pick('imagegenFail', 'imageFail') || FALLBACK_FAIL
+        if (canReply) {
+          if (fromCommand) {
+            await bot.deliver(genTarget, failReplyText(failLine, e.message, [creds.apiKey]))
+              .catch((err) => log.warn(`生图失败应答发送失败 (${genTarget}): ${err.message}`))
+          } else {
+            bot.deliver(genTarget, failLine).catch((err) => log.warn(`生图失败应答发送失败 (${genTarget}): ${err.message}`))
+          }
+        }
+        const rawReason = String(e.message || '')
+        // 错误信息里带上「当前协议」（chat 协议自己已带前缀，别重复拼）
+        const reason = /生图\([^)]*协议\)/.test(rawReason)
+          ? rawReason.slice(0, 140)
+          : `生图(${creds.protocol}协议)失败：${rawReason.slice(0, 140)}`
+        if (fromCommand) return { ok: false, error: reason }
+        throw new Error(`${reason}${canReply
+          ? '｜已把失败如实告诉用户，本轮不要再发任何消息，也不要重试、不要改提示词再调一次'
+          : '｜不要重试'}`)
+      }
+
+      const buf = fs.readFileSync(file)
+      const px = imagePixelSize(buf)
+      const out = {
+        ok: true,
+        file,
+        bytes: buf.length,
+        ms: Date.now() - t0,
+        mode: refs.length ? 'edit' : 'generate',
+        protocol: creds.protocol,
+        size,
+        refs: refs.length,
+        actualSize: px ? `${px.w}x${px.h}` : null,
+      }
+      log.info(`[生图] (${out.protocol}) ${out.mode === 'edit' ? '图生图' : '生图'}完成 (${out.ms}ms, ${out.bytes}B, `
+        + `请求尺寸=${size}, 实际=${out.actualSize || '?'}${refs.length ? `, ref=${refs.join(' + ')}` : ''}, `
+        + `prompt=${prompt.slice(0, 60)}) → ${file}`)
+      if (!canReply) return out
+
+      const r = await bot.sendMedia(genTarget, cqImage(file), args.text ? String(args.text) : '')
+      log.info(`[生图] 已发送 ${genTarget}`)
+      return { ...out, target: genTarget, message_id: r?.messageId ?? r?.id ?? null }
+    }
+
     bot.registerTool('generate_image', {
       description:
         '按提示词生成或修改图片。不传 image = 文生图；传了 image = 图生图/改图，以那张图为参考，'
@@ -533,97 +673,133 @@ export default {
       },
 
       async execute(args = {}) {
-        if (!cfg.enabled) throw new Error('生图功能未启用 (imagegen.enabled=false)')
-        const prompt = String(args.prompt ?? '').trim()
-        if (!prompt) throw new Error('prompt 不能为空')
-        const genTarget = String(args.target || '')
-        const canReply = /^(group|private):\d{1,12}$/.test(genTarget)
+        return executeImage(args)
+      },
+    })
 
-        // image 可字符串（含逗号分隔多张）或数组；逐个过白名单（发往第三方中转，不能任意本地文件外流）
-        const asRefList = (v) => {
-          if (Array.isArray(v)) return v
-          const raw = String(v ?? '').trim()
-          if (!raw) return []
-          // Windows 路径本身可能含逗号：整串能落到真实文件时按单张处理，别拆坏
-          try { if (fs.existsSync(raw)) return [raw] } catch { /* ignore */ }
-          return raw.split(/[\r\n,]+/)
-        }
-        const rawImgs = asRefList(args.image)
-        const refs = rawImgs
-          .map((x) => String(x || '').trim()).filter(Boolean)
-          .map((p) => resolveAllowedImage(p, { ...cfg, refDir: refDirNow(), avatarDir: avatarDirNow() }, bot))
+    // ── /draw：免模型的直连生图命令 ────────────────────────────────
+    // 为什么在插件里自己读图：命令在 intercept 阶段就分发，那时内核的引用反查/入站图落盘
+    // （before-turn）还没发生；这里按与内核相同的溯源顺序取图（本地文件 → 协议端 getFile → 原始 URL），
+    // 落盘到本进程临时目录（在参考图白名单内），再把精确路径交给同一个 executeImage。
 
-        const creds = credsNow()
-        if (!creds.apiKey || !creds.baseUrl) {
-          throw new Error('未配置生图凭据：请设置环境变量 QQ_IMAGEGEN_BASE_URL / QQ_IMAGEGEN_API_KEY，或在实例配置 credentials.gptImage 里填')
-        }
-        const size = chooseSize(args.size, refs)
-
-        // ① 全局冷却：被挡的**不生成、不排队、不代答**，只把「被挡 + 还剩多久 + 一句参考话」交回模型
-        if (inCooldown()) {
-          const left = Math.max(0, cdMs() - (Date.now() - lastGenAt))
-          log.info(`[生图] 冷却中(还剩 ${Math.ceil(left / 1000)}s): 本次不生成不入队, 交模型自己回 (${genTarget || '无 target'})`)
-          return {
-            ok: true,
-            blocked: true,
-            replied: false,
-            cooldownMs: cdMs(),
-            retryAfterMs: left,
-            suggestedText: pick('imagegenBusy', 'imageBusy') || FALLBACK_BUSY,
-            note: `画图冷却中（还剩约 ${Math.ceil(left / 1000)} 秒）：本次**没生成、没入队**，本插件**没有**替你回话。`
-              + '请**自己**用 mcp__qq__send_message 回一句（口吻参考 suggestedText，一两句、别解释机制），然后结束本轮；'
-              + '**不要**再调 generate_image，也不要重试。',
-          }
-        }
-        // ② 冷却从**触发那一刻**起算、含失败 —— 防上游抖动时反复打、反复花钱
-        lastGenAt = Date.now()
-        const turn = bot.currentTurn?.()
-        if (turn) turn.imagegenUsed += 1
-        if (canReply) await maybeAck(genTarget)
-
-        const t0 = Date.now()
-        let file
+    /** 一张入站图（{url,file}）→ 原始字节；协议端溯源失败就试原始 URL。 */
+    async function readIncomingImageBytes(im) {
+      const file = String(im?.file || '')
+      const url = String(im?.url || '')
+      if (!file && !url) throw new Error('参考图缺少地址')
+      let buf = null
+      if (file && fs.existsSync(file) && fs.statSync(file).isFile()) {
+        buf = fs.readFileSync(file)
+      } else if (file && typeof bot.napcat?.getFile === 'function') {
         try {
-          file = await gptGenerate({ prompt, refs, size, timeoutMs: timeoutMs(), creds, tmp: bot.core?.tmp })
-        } catch (e) {
-          log.error(`[生图] ${refs.length ? '图生图' : '生图'}失败 (${Date.now() - t0}ms, prompt=${prompt.slice(0, 60)}): ${e.message}`)
-          // ③ **失败就到此为止**：本插件自己如实说一句（零 token），并在错误里写明"已代答、别补话、别重试"。
-          //    ⚠️ 这里**没有、也不要加**任何重试逻辑 —— 重试是模型自发行为，靠错误文案三处一起掐。
-          if (canReply) {
-            const failLine = pick('imagegenFail', 'imageFail') || FALLBACK_FAIL
-            bot.deliver(genTarget, failLine).catch((err) => log.warn(`生图失败应答发送失败 (${genTarget}): ${err.message}`))
+          const info = await bot.napcat.getFile(file)
+          if (info?.file && fs.existsSync(info.file) && fs.statSync(info.file).isFile()) {
+            buf = fs.readFileSync(info.file)
+          } else if (info?.url && /^https?:\/\//.test(info.url)) {
+            buf = await fetchImageBytes(info.url)
           }
-          const rawReason = String(e.message || '')
-          // 错误信息里带上「当前协议」（chat 协议自己已带前缀，别重复拼）
-          const reason = /生图\([^)]*协议\)/.test(rawReason)
-            ? rawReason.slice(0, 140)
-            : `生图(${creds.protocol}协议)失败：${rawReason.slice(0, 140)}`
-          throw new Error(`${reason}${canReply
-            ? '｜已把失败如实告诉用户，本轮不要再发任何消息，也不要重试、不要改提示词再调一次'
-            : '｜不要重试'}`)
-        }
+        } catch (e) { log.debug(`图片协议溯源失败，尝试原始URL: ${e.message}`) }
+      }
+      if (!buf?.length && /^https?:\/\//.test(url)) buf = await fetchImageBytes(url)
+      if (!buf?.length) throw new Error(`参考图取不到内容: ${file || url}`)
+      // 单张上限：防止一次 /draw 把超大图读进内存
+      if (buf.length > 20 * 1024 * 1024) throw new Error(`参考图过大（${buf.length} 字节，上限 20MiB）`)
+      return buf
+    }
 
-        const buf = fs.readFileSync(file)
-        const px = imagePixelSize(buf)
-        const out = {
-          ok: true,
-          file,
-          bytes: buf.length,
-          ms: Date.now() - t0,
-          mode: refs.length ? 'edit' : 'generate',
-          protocol: creds.protocol,
-          size,
-          refs: refs.length,
-          actualSize: px ? `${px.w}x${px.h}` : null,
-        }
-        log.info(`[生图] (${out.protocol}) ${out.mode === 'edit' ? '图生图' : '生图'}完成 (${out.ms}ms, ${out.bytes}B, `
-          + `请求尺寸=${size}, 实际=${out.actualSize || '?'}${refs.length ? `, ref=${refs.join(' + ')}` : ''}, `
-          + `prompt=${prompt.slice(0, 60)}) → ${file}`)
-        if (!canReply) return out
+    async function fetchImageBytes(url) {
+      const res = await fetch(url, { signal: AbortSignal.timeout(15000) })
+      if (!res.ok) throw new Error(`参考图下载 HTTP ${res.status}`)
+      return Buffer.from(await res.arrayBuffer())
+    }
 
-        const r = await bot.sendMedia(genTarget, cqImage(file), args.text ? String(args.text) : '')
-        log.info(`[生图] 已发送 ${genTarget}`)
-        return { ...out, target: genTarget, message_id: r?.messageId ?? r?.id ?? null }
+    /** 入站图字节 → 本进程临时快照（在 bot.core.tmp.root 下 → 天然过 executeImage 的参考图白名单）。 */
+    function saveIncomingImage(buf) {
+      const ext = IMG_EXT[detectImageMediaType(buf)] || 'png'
+      const file = bot.core?.tmp?.file
+        ? bot.core.tmp.file('incoming', `.${ext}`)
+        : path.join(resolveTmpDir('imagegen'), `qq_draw_${Date.now()}_${++tmpSeq}.${ext}`)
+      fs.writeFileSync(file, buf)
+      return file
+    }
+
+    /**
+     * /draw 的参考图：当前消息附图 + 被引消息里的图，按出现顺序去重后逐张落盘。
+     * 取图失败只跳过那一张（日志留痕）；一张都没取到就抛错，**绝不静默退回文生图**。
+     */
+    async function collectDrawImagePaths(ev) {
+      const sources = []
+      const seen = new Set()
+      const add = (im) => {
+        const key = String(im?.url || im?.file || '').trim()
+        if (!key || seen.has(key)) return
+        seen.add(key)
+        sources.push(im)
+      }
+      for (const im of Array.isArray(ev.images) ? ev.images : []) add(im)
+      if (ev.replyToId) {
+        if (typeof bot.napcat?.msgById !== 'function') throw new Error('引用消息读取不可用（协议端未提供 msgById）')
+        const qMsg = await bot.napcat.msgById(ev.replyToId)
+        if (!qMsg) throw new Error('被引用的消息读取失败，请重新发送图片后再试')
+        const parsed = extractText(qMsg.message ?? qMsg.raw_message ?? '', bot.napcat.selfId)
+        for (const im of parsed.images || []) add(im)
+      }
+      if (!sources.length) return []
+      const paths = []
+      for (const im of sources) {
+        try {
+          paths.push(saveIncomingImage(await readIncomingImageBytes(im)))
+        } catch (e) {
+          log.warn(`/draw 参考图跳过（共 ${sources.length} 张）: ${e.message}`)
+        }
+      }
+      if (!paths.length) throw new Error('参考图片读取失败，请重新发送图片后再试')
+      return paths
+    }
+
+    bot.registerCommand('draw', {
+      permission: 'any',
+      description: '直接生成图片：群聊同一条消息发送 @机器人 /draw 提示词；私聊可直接使用',
+      async handler(ev) {
+        // 群聊必须 @ 本机（本地命令在 intercept 分发，此时 ev.wake 还没算；已唤醒的场景也放行）
+        if (ev.isGroup && !ev.mentionedSelf && !ev.wake) {
+          ev.stopped = true
+          ev.stopReason = 'imagegen:draw-requires-mention'
+          return
+        }
+        ev.stopped = true
+        ev.stopReason = 'imagegen:draw'
+        if (!cfg.enabled) {
+          ev.stopReason = 'imagegen:draw-disabled'
+          await bot.deliver(ev.chatKey, '生图功能当前未启用').catch((e) => log.warn(`/draw 回执发送失败: ${e.message}`))
+          return
+        }
+        if (cfg.drawCommandEnabled === false) {
+          ev.stopReason = 'imagegen:draw-disabled'
+          await bot.deliver(ev.chatKey, '/draw 命令当前已关闭').catch((e) => log.warn(`/draw 回执发送失败: ${e.message}`))
+          return
+        }
+        const match = String(ev.text || '').trim().match(/^\/draw(?:\s+([\s\S]*))?$/i)
+        const prompt = String(match?.[1] || '').trim()
+        if (!prompt) {
+          await bot.deliver(ev.chatKey, '用法：/draw 提示词').catch((e) => log.warn(`/draw 回执发送失败: ${e.message}`))
+          return
+        }
+        try {
+          // 先看冷却再取图：冷却中不白下载引用图
+          const earlyBlock = cooldownBlock(ev.chatKey, { fromCommand: true })
+          if (earlyBlock) {
+            await bot.deliver(ev.chatKey, earlyBlock.suggestedText)
+            return
+          }
+          const image = await collectDrawImagePaths(ev)
+          // 提示词原样交给执行器：不经过聊天模型，不改写
+          await executeImage({ prompt, image, target: ev.chatKey }, { fromCommand: true })
+        } catch (e) {
+          log.warn(`/draw 失败 (${ev.chatKey}): ${e.message}`)
+          await bot.deliver(ev.chatKey, failReplyText('⚠️ 生图暂时不可用', e?.message || '未知错误', [credsNow().apiKey]))
+            .catch((err) => log.warn(`/draw 失败回执发送失败: ${err.message}`))
+        }
       },
     })
 
