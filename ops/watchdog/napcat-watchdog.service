@@ -1,0 +1,10 @@
+[Unit]
+Description=NapCat watchdog (login / message-service health)
+After=napcat.service
+
+[Service]
+Type=oneshot
+# 必须以 root 运行：需要 systemctl restart napcat
+ExecStart=/home/ubuntu/napcat-setup/napcat-watchdog.sh
+TimeoutStartSec=120
+Nice=10
